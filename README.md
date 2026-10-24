@@ -1,5 +1,5 @@
 # PageEncode
 
-Bit-pack groups of 32 numeric values in Parquet bit order. Run `make test` to check the byte layout.
+Bit-pack numeric values and encode binary definition levels. Run `make test` for the byte-layout and exhaustive definition-level checks.
 
 PageEncode code is distributed under the [MIT license](LICENSE).
