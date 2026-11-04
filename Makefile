@@ -1,13 +1,8 @@
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 .PHONY: test
-test: build/bitpack build/levels
-	./build/bitpack
-	./build/levels
+test: build/codecs
+	./build/codecs
 
-build/bitpack: tests/bitpack.cpp include/pageencode/detail/codec/bitpack.hpp
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude -Ithird_party/zstd $< -o $@
-
-build/levels: tests/levels.cpp include/pageencode/detail/levels.hpp
+build/codecs: tests/codecs.cpp $(wildcard include/pageencode/detail/codec/*.hpp) include/pageencode/detail/common.hpp include/pageencode/types.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iinclude -Ithird_party/zstd $< -o $@

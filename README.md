@@ -1,5 +1,5 @@
 # PageEncode
 
-Bit-pack numeric values and encode binary definition levels. Run `make test` for the byte-layout and exhaustive definition-level checks.
+Page-local codecs for integer and double values. The encodings follow [Apache Parquet](https://parquet.apache.org/docs/file-format/data-pages/encodings/). The floating-point codec implements [ALP](https://doi.org/10.1145/3626717). Run `make test`. Vendored code and licenses are in [third_party/zstd](third_party/zstd/README.md).
 
 PageEncode code is distributed under the [MIT license](LICENSE).

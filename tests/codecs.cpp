@@ -1,4 +1,9 @@
+#include <pageencode/detail/codec/alp.hpp>
 #include <pageencode/detail/codec/bitpack.hpp>
+#include <pageencode/detail/codec/bss.hpp>
+#include <pageencode/detail/codec/dbp.hpp>
+#include <pageencode/detail/codec/dict.hpp>
+
 #include <array>
 
 int main() {

@@ -1,19 +1,13 @@
-// Definition levels of a flat nullable column (max level 1) as DataPageV2 stores them: Parquet's RLE/bit-packed
-// hybrid at bit width 1, no length prefix. The input is a validity bitmap in Arrow's layout (bit i = 1 when row i is
-// non-null, least significant bit first, byte-aligned at the page's first row) of n rows, n < 2^20. Runs:
-//   RLE of L equal rows       varint(L << 1), then 1 value byte          hdr(2L) + 1 bytes
-//   bit-packed of g groups    varint(g << 1 | 1), then g bytes (8g rows)  hdr(2g + 1) + g bytes
-// Only the last run may cover rows past n (a bit-packed run padded with 0s).
-//   encode_levels  a minimum-size stream.
-//   decode_levels  the bitmap back, a word at a time.
-// Little-endian; padding bits past row n in the bitmap's last byte may hold anything.
 #pragma once
+#include <array>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
+namespace pageencode {
+namespace detail {
 namespace levels {
 
 inline int hdr(uint64_t x) { int k = 1; while (x >= 128) { x >>= 7; ++k; } return k; }
@@ -23,6 +17,13 @@ inline int get_bit(const uint8_t* bm, size_t i) { return bm[i >> 3] >> (i & 7) &
 inline size_t max_bytes(size_t n) { return (n + 7) / 8 + 16; }
 // bytes decode_levels may touch in the bitmap it writes (it stores whole words)
 inline size_t bitmap_capacity(size_t n) { return (n + 7) / 8 + 16; }
+// the zero bits of rows [0, n) (bits past row n are ignored)
+inline size_t count_nulls(const uint8_t* bm, size_t n) {
+    size_t ones = 0, full = n / 8;
+    for (size_t b = 0; b < full; ++b) ones += size_t(__builtin_popcount(bm[b]));
+    if (n & 7) ones += size_t(__builtin_popcount(bm[full] & ((1u << (n & 7)) - 1)));
+    return n - ones;
+}
 
 // rows [j, j + 8g) of the bitmap as g bytes, rows from n on as 0
 inline uint8_t* put_rows(uint8_t* p, const uint8_t* bm, size_t n, size_t j, size_t g) {
@@ -48,43 +49,44 @@ inline uint8_t* put_rows(uint8_t* p, const uint8_t* bm, size_t n, size_t j, size
 inline uint8_t* put_rle(uint8_t* p, size_t L, int v) { p = put_vlq(p, uint64_t(L) << 1); *p++ = uint8_t(v); return p; }
 inline uint8_t* put_bp(uint8_t* p, const uint8_t* bm, size_t n, size_t j, size_t g) { return put_rows(put_vlq(p, uint64_t(g) << 1 | 1), bm, n, j, g); }
 
-// A monotone deque of indices with nondecreasing keys, for sliding-window minima.
-struct MinQ {
-    std::vector<int32_t> a; size_t h = 0, t = 0;
-    void reset(size_t cap) { if (a.size() < cap) a.resize(cap); h = t = 0; }
-    bool empty() const { return h == t; }
-    int32_t front() const { return a[h]; }
-    template <class K> void push(int32_t j, K key) { auto kj = key(j); while (t > h && key(a[t - 1]) >= kj) --t; a[t++] = j; }
-};
-
 // A run of 64-77 or 8192-8205 rows: its RLE header can change size within the normal form (starts and ends within 7
 // rows of the run's ends), so it keeps up to two end states.
 inline bool boundary_run(int64_t L) { return (L >= 64 && L <= 77) || (L >= 8192 && L <= 8205); }
 
-// Sliding-window minima of u_j = 8 cost_j - e_j over nodes j with e_j < t, by bit-packed header size: e_j in
+// Bounded nondominated frontier of u_j = 8 cost_j - e_j over nodes j with e_j < t, by bit-packed header size: e_j in
 // [t-504, t-1] (g in [1,63]), [t-65528, t-505] ([64,8191]) and below (8192+). t never decreases.
 struct Win {
-    MinQ w1, w2; int32_t m3; size_t p1, p2, p3;
-    void reset(size_t K) { w1.reset(K + 1); w2.reset(K + 1); m3 = -1; p1 = p2 = p3 = 0; }
-    // the least cost_j + g + hdr(2g+1), g = ceil((t - e_j) / 8), over nodes [0, done); its j in jj
-    int64_t query(int64_t t, size_t done, const std::vector<int32_t>& e, const std::vector<int32_t>& u, int32_t& jj) {
-        auto uf = [&](int32_t j) { return u[j]; };
-        for (; p1 < done && e[p1] <= t - 1; ++p1) w1.push(int32_t(p1), uf);
-        while (!w1.empty() && e[w1.front()] < t - 504) ++w1.h;
-        for (; p2 < done && e[p2] <= t - 505; ++p2) w2.push(int32_t(p2), uf);
-        while (!w2.empty() && e[w2.front()] < t - 65528) ++w2.h;
-        for (; p3 < done && e[p3] <= t - 65529; ++p3) if (m3 < 0 || u[p3] < u[m3]) m3 = int32_t(p3);
-        int64_t k = INT64_MAX;
-        if (!w1.empty()) { k = ((u[w1.front()] + t + 7) >> 3) + 1; jj = w1.front(); }
-        if (!w2.empty() && ((u[w2.front()] + t + 7) >> 3) + 2 < k) { k = ((u[w2.front()] + t + 7) >> 3) + 2; jj = w2.front(); }
-        if (m3 >= 0 && ((u[m3] + t + 7) >> 3) + 3 < k) { k = ((u[m3] + t + 7) >> 3) + 3; jj = m3; }
+    struct Entry { int32_t end, key, node; };
+    std::array<Entry,16> a;
+    size_t used = 0, next = 0, p1 = 0, p2 = 0;
+    void reset(size_t) {
+        used = next = p1 = p2 = 0;
+    }
+    [[gnu::always_inline]] inline int32_t query(int32_t t, size_t done, const std::vector<int32_t>& e,
+                  const std::vector<int32_t>& u, int32_t& jj) {
+        for (; next < done && e[next] < t; ++next) {
+            if (used && u[next] - a[0].key >= (e[next] - a[0].end < 65025 ? 8 : 16)) continue;
+            while (used && a[used - 1].key >= u[next]) --used;
+            p1 = std::min(p1, used); p2 = std::min(p2, used);
+            a[used++] = {e[next], u[next], int32_t(next)};
+        }
+        while (p1 < used && a[p1].end < t - 504) ++p1;
+        while (p2 < used && a[p2].end < t - 65528) ++p2;
+        int32_t k = INT32_MAX;
+        if (p1 < used) { jj = a[p1].node; k = ((a[p1].key + t + 7) >> 3) + 1; }
+        if (p2 < p1 && ((a[p2].key + t + 7) >> 3) + 2 < k) {
+            jj = a[p2].node; k = ((a[p2].key + t + 7) >> 3) + 2;
+        }
+        if (p2 > 0 && ((a[0].key + t + 7) >> 3) + 3 < k) {
+            jj = a[0].node; k = ((a[0].key + t + 7) >> 3) + 3;
+        }
         return k;
     }
 };
 
 // Scratch, reused across pages (one per thread). Node arrays keep their high-water size.
 struct Scratch {
-    std::vector<int32_t> cs, ce, rs, e, from, u, chain;
+    std::vector<int32_t> rs, e, from, u, chain;
     Win w;
 };
 
@@ -113,8 +115,16 @@ inline size_t candidates(const uint8_t* bm, size_t n, std::vector<int32_t>& cs, 
         if (f == l) return;
         uint64_t z = ~d, m2 = z & z >> 1, m4 = m2 & m2 >> 2, m8 = m4 & m4 >> 4;
         uint64_t inside = (l - 8 > f) ? m8 & ((~uint64_t(0) << (f + 1)) & ((uint64_t(1) << (l - 7)) - 1)) : 0;
-        if (inside) { for (uint64_t r = d & (d - 1); r; r &= r - 1) emit(int64_t(base) + __builtin_ctzll(r)); }
-        else last = int64_t(base) + l;
+        // Each zero stretch of length >=8 between change bits is exactly one
+        // candidate. Visit those stretches directly, skipping shorter runs.
+        while (inside) {
+            const int start = __builtin_ctzll(inside);
+            const int end = __builtin_ctzll(d & (~uint64_t(0) << start));
+            last = int64_t(base) + start - 1;
+            emit(int64_t(base) + end);
+            inside &= ~uint64_t(0) << end;
+        }
+        last = int64_t(base) + l;
     };
     size_t full = n / 64, k = 0;
     uint64_t w = word(0);
@@ -132,42 +142,111 @@ inline size_t candidates(const uint8_t* bm, size_t n, std::vector<int32_t>& cs, 
     return slots;
 }
 
+template<class Emit> inline void visit_candidates(const uint8_t* bm, size_t n, Emit&& emit_run) {
+    if (n == 0) return;
+    size_t nb = (n + 7) / 8, nw = (n + 63) / 64;
+    auto word = [&](size_t k) -> uint64_t {
+        if (8 * k + 8 <= nb) { uint64_t w; std::memcpy(&w, bm + 8 * k, 8); return w; }
+        uint64_t w = 0; if (8 * k < nb) std::memcpy(&w, bm + 8 * k, nb - 8 * k); return w;
+    };
+    int64_t last = -1;   // the previous change: a run starts at last + 1
+    auto emit = [&](int64_t c) {
+        if (c - last >= 9) emit_run(int32_t(last + 1), int32_t(c + 1));
+        last = c;
+    };
+    auto process = [&](uint64_t d, size_t base) {
+        if (!d) return;
+        int f = __builtin_ctzll(d), l = 63 - __builtin_clzll(d);
+        emit(int64_t(base) + f);
+        if (f == l) return;
+        uint64_t z = ~d, m2 = z & z >> 1, m4 = m2 & m2 >> 2, m8 = m4 & m4 >> 4;
+        uint64_t inside = (l - 8 > f) ? m8 & ((~uint64_t(0) << (f + 1)) & ((uint64_t(1) << (l - 7)) - 1)) : 0;
+        // Each zero stretch of length >=8 between change bits is exactly one
+        // candidate. Visit those stretches directly, skipping shorter runs.
+        while (inside) {
+            const int start = __builtin_ctzll(inside);
+            const int end = __builtin_ctzll(d & (~uint64_t(0) << start));
+            last = int64_t(base) + start - 1;
+            emit(int64_t(base) + end);
+            inside &= ~uint64_t(0) << end;
+        }
+        last = int64_t(base) + l;
+    };
+    size_t full = n / 64, k = 0;
+    uint64_t w = word(0);
+    for (; k + 1 < full; ++k) {   // whole words with a whole next word
+        uint64_t nx; std::memcpy(&nx, bm + 8 * (k + 1), 8);
+        process(w ^ (w >> 1 | nx << 63), 64 * k); w = nx;
+    }
+    for (; k < nw; ++k) {   // the last one or two words: changes only before row n-1
+        uint64_t nx = k + 1 < nw ? word(k + 1) : 0, d = w ^ (w >> 1 | nx << 63);
+        size_t base = 64 * k;
+        if (base + 64 >= n) d &= (uint64_t(1) << (n - 1 - base)) - 1;
+        process(d, base); w = nx;
+    }
+    emit(int64_t(n) - 1);   // the last run ends at n
+
+}
+
 // The smallest encoding of a page with nulls (and not all null). A DP over the candidate runs: a non-boundary run
 // keeps one node (RLE to its end, any start in its first 8 rows costs the same), a boundary run at most two (its full
 // end, and the last end before its RLE header grows a byte), each from the least-cost prefix (latest start on ties).
-// Nodes' bit-packed gaps come from the sliding window.
+// Nodes' bit-packed gaps come from the bounded frontier.
+// True iff the real bitmap contains 16 consecutive equal bits.
+// Fifteen consecutive zero change bits are necessary and sufficient.
+inline bool has_run16(const uint8_t* bm, size_t n) {
+    if (n < 16) return false;
+    unsigned carry = 0;
+    for (size_t base = 0; base < n - 1; base += 64) {
+        uint64_t w = 0;
+        const size_t bytes = std::min(size_t(8), (n - base + 7) / 8);
+        std::memcpy(&w, bm + base / 8, bytes);
+        uint64_t d = w ^ (w >> 1);
+        if (base + 64 < n) d ^= uint64_t(bm[base / 8 + 8] & 1) << 63;
+        const size_t valid = std::min(size_t(64), n - 1 - base);
+        if (valid < 64) d |= ~uint64_t(0) << valid;
+        if (!d || carry + unsigned(__builtin_ctzll(d)) >= 15) return true;
+        const uint64_t z = ~d, m2 = z & (z >> 1), m4 = m2 & (m2 >> 2), m8 = m4 & (m4 >> 4);
+        if (m8 & (m8 >> 7)) return true;
+        carry = unsigned(__builtin_clzll(d));
+    }
+    return false;
+}
+
 inline size_t encode_dp(const uint8_t* bm, size_t n, uint8_t* out, Scratch& F) {
     if (n == 0) return 0;
-    bool long16; size_t K = candidates(bm, n, F.cs, F.ce, long16);
-    auto& cs = F.cs; auto& ce = F.ce; size_t C = cs.size();
-    // no run of 16+ rows: all bit-packed is optimal at these page lengths
-    if (C == 0 || (!long16 && ((n >= 617 && n <= 65528) || n >= 65761))) return size_t(put_bp(out, bm, n, 0, (n + 7) / 8) - out);
+    if (((n >= 617 && n <= 65528) || n >= 65761) && !has_run16(bm, n))
+        return size_t(put_bp(out, bm, n, 0, (n + 7) / 8) - out);
     auto &rs = F.rs, &e = F.e, &from = F.from, &u = F.u;
-    auto grow = [K](auto& v) { if (v.size() < K) v.resize(K); };
-    grow(rs); grow(e); grow(from); grow(u); F.w.reset(K);
+    auto ensure = [&](size_t K) {
+        if (u.size() >= K) return;
+        const size_t cap = std::max(K, std::max(size_t(64), u.size() * 2));
+        rs.resize(cap); e.resize(cap); from.resize(cap); u.resize(cap);
+    };
+    ensure(1); F.w.reset(u.size());
     rs[0] = e[0] = u[0] = 0; from[0] = -1;   // node 0: the page start
     size_t used = 1;
-    auto add = [&](int32_t st, int32_t en, int64_t c, int32_t f) { rs[used] = st; e[used] = en; from[used] = f; u[used] = int32_t(8 * c - en); ++used; };
-    auto cost = [&](int32_t j) -> int64_t { return (int64_t(u[j]) + e[j]) / 8; };
+    auto add = [&](int32_t st, int32_t en, int32_t c, int32_t f) __attribute__((always_inline)) { if (used == u.size()) ensure(used + 1); rs[used] = st; e[used] = en; from[used] = f; u[used] = int32_t(8 * c - en); ++used; };
+    auto cost = [&](int32_t j) -> int32_t { return (u[j] + e[j]) >> 3; };
     int32_t full_prev = 0;   // the node ending at the previous candidate's end
-    for (size_t m = 0; m < C; ++m) {
-        int32_t a = cs[m], b = ce[m], L = b - a; size_t done = used;
+    visit_candidates(bm, n, [&](int32_t a, int32_t b) {
+        int32_t L = b - a; size_t done = used;
         if (!boundary_run(L)) {   // one node, RLE to b; its header is the same for every start in [a, a+7]
-            int64_t h = (L <= 63 ? 2 : L <= 8191 ? 3 : 4), c = INT64_MAX; int32_t f = -1, st = a, jj = 0;
+            int32_t h = (L <= 63 ? 2 : L <= 8191 ? 3 : 4), c = INT32_MAX; int32_t f = -1, st = a, jj = 0;
             if (e[full_prev] == a) { c = cost(full_prev) + h; f = full_prev; }
-            int64_t k = F.w.query(a, done, e, u, jj);
-            if (k != INT64_MAX && k + h < c) { c = k + h; f = jj; st = e[jj] + ((a - e[jj] + 7) & ~int32_t(7)); }
+            int32_t k = F.w.query(a, done, e, u, jj);
+            if (k != INT32_MAX && k + h < c) { c = k + h; f = jj; st = e[jj] + ((a - e[jj] + 7) & ~int32_t(7)); }
             add(st, b, c, f); full_prev = int32_t(used - 1);
-            continue;
+            return;
         }
         // the least prefix cost (RLE costs here differ by at most one); among equal costs the latest start
-        int64_t pc = INT64_MAX; int32_t start = a, parent = 0;
+        int32_t pc = INT32_MAX; int32_t start = a, parent = 0;
         if (e[full_prev] == a) { pc = cost(full_prev); parent = full_prev; }
         for (int32_t t = a; t < a + 8;) {   // a returned start st covers every start in [t, st]
             int32_t jj = 0;
-            int64_t q = F.w.query(t, done, e, u, jj);
+            int32_t q = F.w.query(t, done, e, u, jj);
             if (q > pc) break;   // larger prefix costs cannot win: the RLE costs differ by at most one
-            if (q == INT64_MAX) { ++t; continue; }
+            if (q == INT32_MAX) { ++t; continue; }
             int32_t st = e[jj] + ((t - e[jj] + 7) & ~int32_t(7));
             if (q < pc || (q == pc && st > start)) { pc = q; start = st; parent = jj; }
             t = st + 1;
@@ -176,19 +255,19 @@ inline size_t encode_dp(const uint8_t* bm, size_t n, uint8_t* out, Scratch& F) {
         if (cut >= b - 7 && cut < b) add(start, cut, pc + cheap, parent);   // the last end at the cheaper header
         add(start, b, pc + cheap + (b > cut), parent);
         full_prev = int32_t(used - 1);
-    }
+    });
     // the end: a padded bit-packed run from any node (the window's ceiling), or none from a node ending at n
     int32_t last = 0;
-    int64_t fin = F.w.query(int64_t(n), used, e, u, last);
+    int32_t fin = F.w.query(int32_t(n), used, e, u, last);
     if (e[used - 1] == int32_t(n) && cost(int32_t(used - 1)) <= fin) last = int32_t(used - 1);
     auto& chain = F.chain; chain.clear(); for (int32_t m = last; m > 0; m = from[m]) chain.push_back(m);
-    uint8_t* p = out; int64_t at = 0;
+    uint8_t* p = out; int32_t at = 0;
     for (size_t q = chain.size(); q-- > 0;) {
         int32_t m = chain[q];
         if (rs[m] > at) p = put_bp(p, bm, n, size_t(at), size_t(rs[m] - at) / 8);
         p = put_rle(p, size_t(e[m] - rs[m]), get_bit(bm, size_t(rs[m]))); at = e[m];
     }
-    if (at < int64_t(n)) p = put_bp(p, bm, n, size_t(at), (n - size_t(at) + 7) / 8);
+    if (at < int32_t(n)) p = put_bp(p, bm, n, size_t(at), (n - size_t(at) + 7) / 8);
     return size_t(p - out);
 }
 
@@ -213,6 +292,19 @@ inline void set_ones(uint8_t* bm, size_t i, size_t L) {
 // the bytes are a valid encoding of exactly n rows (the last run may pad).
 inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) {
     const size_t nb = (n + 7) / 8;
+    if (n && len >= 2) {   // one run for the whole page (every page without nulls, every all-null page): one pass
+        uint64_t h = 0; int sh = 0; size_t q = 0;
+        do { h |= uint64_t(in[q] & 127) << sh; sh += 7; } while ((in[q++] & 128) && q < len && sh <= 28);
+        const bool ended = !(in[q - 1] & 128);   // the header's last byte ends it (else the general decoder rejects it)
+        const bool rle = ended && !(h & 1) && (h >> 1) == n && q + 1 == len && in[q] <= 1;
+        const bool bp = ended && (h & 1) && (h >> 1) == nb && q + nb == len;
+        if (rle || bp) {
+            if (rle) std::memset(bm, in[q] ? 0xFF : 0, nb); else std::memcpy(bm, in + q, nb);
+            if (n & 7) bm[nb - 1] &= uint8_t((1u << (n & 7)) - 1);
+            std::memset(bm + nb, 0, 8);
+            return true;
+        }
+    }
     std::memset(bm, 0, nb + 8);
     size_t i = 0, q = 0;
     while (i < n) {
@@ -243,3 +335,5 @@ inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) 
 }
 
 }  // namespace levels
+}  // namespace detail
+}  // namespace pageencode
