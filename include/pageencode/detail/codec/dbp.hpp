@@ -36,8 +36,9 @@ PAGEENCODE_INLINE void dbp_encode_body(const T* v, size_t n, Bytes& out) {
     T d[128];
     U rel[128];
     const auto& pack = pack_table<U>();
-    for (size_t b = 0; b < nd; b += 128) {
-        const size_t cnt = std::min<size_t>(128, nd - b);
+    // One block of cnt deltas. A whole block is the same code with cnt a constant (128): its loops then have known
+    // lengths, which GCC needs to vectorize them at -O2.
+    const auto block = [&](size_t b, const size_t cnt) __attribute__((always_inline)) {
         for (size_t i = 0; i < cnt; ++i) d[i] = T(U(U(v[b + i + 1]) - U(v[b + i])));
         T mn = std::numeric_limits<T>::max();
         if constexpr (sizeof(T) == 4) {
@@ -72,6 +73,10 @@ PAGEENCODE_INLINE void dbp_encode_body(const T* v, size_t n, Bytes& out) {
             widths[m] = uint8_t(bits_for(uint64_t(any)));
         }
         for (size_t m = 0; m < minis; ++m) p = pack[widths[m]](rel + m * 32, p);
+    };
+    for (size_t b = 0; b < nd; b += 128) {
+        if (nd - b >= 128) block(b, 128);
+        else block(b, nd - b);
     }
     out.resize(size_t(p - out.data()));
 }
@@ -92,6 +97,42 @@ void dbp_encode(const T* v, size_t n, Bytes& out) {
     if (use_avx2()) return dbp_encode_avx2(v, n, out);
 #endif
     dbp_encode_plain(v, n, out);
+}
+
+// A whole miniblock: out[k] = running + the sum over j <= k of (mn + buf[j]), modular; returns out[31]. Per 16-byte
+// register (four int32 or two int64 lanes): the prefix sums within the register by lane shifts, plus the sum of
+// everything before it, a carry that advances by one add per register. Uses vector extensions (SSE2, AVX, NEON).
+template <class U, class T>
+PAGEENCODE_INLINE U dbp_sums(const U* buf, U mn, U running, T* out) {
+#ifdef PAGEENCODE_SHUFFLE
+    typedef U V __attribute__((vector_size(16)));
+    constexpr size_t L = 16 / sizeof(U);
+    const V zero = {};
+    const V base = zero + mn;
+    V carry = zero + running;
+    for (size_t g = 0; g < 32; g += L) {
+        V x;
+        std::memcpy(&x, buf + g, 16);
+        x += base;
+        if constexpr (L == 4) {
+            x += PAGEENCODE_SHUFFLE(zero, x, 0, 4, 5, 6);
+            x += PAGEENCODE_SHUFFLE(zero, x, 0, 1, 4, 5);
+        } else {
+            x += PAGEENCODE_SHUFFLE(zero, x, 0, 2);
+        }
+        const V y = x + carry;
+        std::memcpy(out + g, &y, 16);
+        if constexpr (L == 4) carry += PAGEENCODE_SHUFFLE(x, x, 3, 3, 3, 3);
+        else carry += PAGEENCODE_SHUFFLE(x, x, 1, 1);
+    }
+    return carry[0];
+#else
+    for (size_t k = 0; k < 32; ++k) {
+        running = U(running + mn + buf[k]);
+        out[k] = T(running);
+    }
+    return running;
+#endif
 }
 
 template <class T, bool A>
@@ -119,17 +160,8 @@ PAGEENCODE_INLINE void dbp_decode_body(const uint8_t* p, size_t size, size_t n, 
             if (widths[m] > sizeof(U) * 8 || size_t(end - p) < 4 * size_t(widths[m])) fail("bad DBP miniblock");
             p = unpack[widths[m]](p, buf);
             const size_t take = std::min<size_t>(32, n - i);
-            if (take == 32) {   // a whole miniblock: prefix sums of four 8-value runs (independent chains), then the
-                U t[32];        // carries; the same sums as the running loop (modular), with a quarter of its critical path
-                for (int k = 0; k < 32; ++k) t[k] = U(mn + buf[k]);
-                for (int g = 0; g < 4; ++g)
-                    for (int k = 1; k < 8; ++k) t[8 * g + k] = U(t[8 * g + k] + t[8 * g + k - 1]);
-                const U c1 = t[7], c2 = U(c1 + t[15]), c3 = U(c2 + t[23]);
-                for (int k = 8; k < 16; ++k) t[k] = U(t[k] + c1);
-                for (int k = 16; k < 24; ++k) t[k] = U(t[k] + c2);
-                for (int k = 24; k < 32; ++k) t[k] = U(t[k] + c3);
-                for (int k = 0; k < 32; ++k) out[i + k] = T(U(running + t[k]));
-                running = U(running + t[31]);
+            if (take == 32) {   // a whole miniblock
+                running = dbp_sums(buf, mn, running, out + i);
                 i += 32;
                 continue;
             }

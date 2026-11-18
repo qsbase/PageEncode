@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "codec/bss.hpp"
 #include "codec/dbp.hpp"
 #include "codec/dict.hpp"
 #include <algorithm>
@@ -87,13 +88,18 @@ struct Table {
   uint32_t& stamp(size_t i) { return e[i].s; } const uint32_t& stamp(size_t i) const { return e[i].s; }
   void alloc(size_t cap) { e.assign(cap, E{}); }
 #elif PAGEENCODE_FEAT_TABLE == 2
-  std::vector<uint64_t> blk; U* k_ = nullptr; uint32_t *c_ = nullptr, *l_ = nullptr, *s_ = nullptr;
+  // One zeroed malloc block; each array is created in it by placement new (so every access is to an object of its
+  // own type), the stamps value-initialized because they are read before they are written. Move-only.
+  struct Free { void operator()(void* p) const { std::free(p); } };
+  std::unique_ptr<void, Free> blk; U* k_ = nullptr; uint32_t *c_ = nullptr, *l_ = nullptr, *s_ = nullptr;
   U& key(size_t i) { return k_[i]; } uint32_t& cnt(size_t i) { return c_[i]; } uint32_t& last(size_t i) { return l_[i]; }
   uint32_t& stamp(size_t i) { return s_[i]; } const uint32_t& stamp(size_t i) const { return s_[i]; }
   void alloc(size_t cap) {
     const size_t gap = 5 * 64, kb = cap * sizeof(U) + gap, wb = cap * 4 + gap;     // array starts 5 cache lines apart (mod)
-    blk.assign((kb + 3 * wb) / 8 + 8, 0); uint8_t* p = (uint8_t*)blk.data();
-    k_ = (U*)p; c_ = (uint32_t*)(p + kb); l_ = (uint32_t*)(p + kb + wb); s_ = (uint32_t*)(p + kb + 2 * wb);
+    blk.reset(std::calloc(kb + 3 * wb + 64, 1)); if (!blk) throw std::bad_alloc();
+    unsigned char* p = static_cast<unsigned char*>(blk.get());
+    k_ = ::new (static_cast<void*>(p)) U[cap]; c_ = ::new (static_cast<void*>(p + kb)) uint32_t[cap];
+    l_ = ::new (static_cast<void*>(p + kb + wb)) uint32_t[cap]; s_ = ::new (static_cast<void*>(p + kb + 2 * wb)) uint32_t[cap]();
   }
 #else
   std::vector<U> k_; std::vector<uint32_t> c_, l_, s_;
@@ -153,10 +159,11 @@ struct Scratch {
   Bytes enc, enc2; std::vector<uint32_t> idx; std::vector<U> dvals; Table<U> pt;   // probe encodings
 };
 
-// Drive one streaming call to completion; an error (none expected: valid levels, an output buffer above the bound)
-// throws instead of looping forever. Same outputs as the bare loop.
+// Drive one streaming call to completion; an error or a full output buffer (neither expected: valid levels, an output
+// buffer above the bound) throws instead of looping forever. Same outputs as the bare loop.
 inline void zloop(ZSTD_CCtx* c, ZSTD_outBuffer* out, ZSTD_inBuffer* in, ZSTD_EndDirective e) {
-  while (zcheck(ZSTD_compressStream2(c, out, in, e)) != 0) {}
+  while (zcheck(ZSTD_compressStream2(c, out, in, e)) != 0)
+    if (out->pos == out->size) fail("zstd: output buffer full");   // not an error to zstd: it would return > 0 forever
 }
 // One streaming zstd pass over src with a flush halfway: *s1 = compressed bytes after the first half (frame header
 // included), *s2 = after all of it. s2 - s1 is what the second half costs with the first as history, i.e. the
@@ -312,26 +319,10 @@ PAGEENCODE_INLINE void alp(const uint64_t* x, size_t n, float* o) {
   o[0] = (float)be; o[1] = (float)bexc; o[2] = (float)bw;
 }
 
+// ------------------------------------------------------------------ byte stream split (for PRB_BSS)
+// The codec's 16-values-at-a-time kernel (the same bytes as bss_encode).
 template <int W>
-PAGEENCODE_INLINE void bss_split(const uint8_t* src, size_t n, uint8_t* out) {
-  size_t i = 0;
-#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)
-  typedef uint8_t v16 __attribute__((vector_size(16)));
-  for (; i + 16 <= n; i += 16) {
-    v16 r[W], t[W];
-    for (int j = 0; j < W; j++) std::memcpy(&r[j], src + i * W + 16 * j, 16);
-    for (int st = 0; st < 4; st++) {
-      for (int j = 0; j < W / 2; j++) {
-        t[2 * j] = __builtin_shufflevector(r[j], r[j + W / 2], 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-        t[2 * j + 1] = __builtin_shufflevector(r[j], r[j + W / 2], 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
-      }
-      for (int j = 0; j < W; j++) r[j] = t[j];
-    }
-    for (int k = 0; k < W; k++) std::memcpy(out + (size_t)k * n + i, &r[k], 16);
-  }
-#endif
-  for (; i < n; i++) for (int k = 0; k < W; k++) out[(size_t)k * n + i] = src[i * W + k];
-}
+PAGEENCODE_INLINE void bss_split(const uint8_t* src, size_t n, uint8_t* out) { codec::bss_encode_w<W, false>(src, n, out); }
 
 // ------------------------------------------------------------------ table passes (template variants, see scheme)
 template <class U> struct VTOut { size_t untracked = 0, rep = 0, r1 = 0, r16 = 0, r256 = 0, r4k = 0, vcont = 0, vcontw = 0, vstr = 0; uint32_t vbest = 0, vbc = 0; };
@@ -436,9 +427,9 @@ template <class U>
 PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int lagv, int lagd, int level, Scratch<U>& s, float* out,
                                    uint64_t rm, VtFn<U> vt, DtFn<U> dt) {
   constexpr int W = sizeof(U);
-#define ANY(mask) ((rm & (mask)) != 0)
-#define ON(f) ANY(B(f))
-  const bool BH = ANY(M_BH), DH = ANY(M_DH), VT = ANY(M_VT), DT = ANY(M_DT);
+#define PAGEENCODE_ANY(mask) ((rm & (mask)) != 0)
+#define PAGEENCODE_ON(f) PAGEENCODE_ANY(B(f))
+  const bool BH = PAGEENCODE_ANY(M_BH), DH = PAGEENCODE_ANY(M_DH), VT = PAGEENCODE_ANY(M_VT), DT = PAGEENCODE_ANY(M_DT);
   if (n == 0) return;
   // byte histograms, two interleaved copies per plane (constant planes otherwise stall on one counter)
   alignas(64) uint32_t bh[2][W][256];
@@ -457,7 +448,7 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
   const uint8_t* bytes = (const uint8_t*)x;
 
   // the delta stream y[j] = x[j + 1] - x[j] (wrapping, as U), for every family that reads it
-  const bool NEEDD = DT || ON(LAGD);   // the others compute deltas on the fly (an extra pass over an array costs more)
+  const bool NEEDD = DT || PAGEENCODE_ON(LAGD);   // the others compute deltas on the fly (an extra pass over an array costs more)
   const size_t m = n - 1;   // deltas
   if (NEEDD) { if (s.delta.size() < n) s.delta.resize(n); for (size_t j = 0; j < m; j++) s.delta[j] = (U)(x[j + 1] - x[j]); }
   const U* y = s.delta.data();
@@ -465,18 +456,18 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
 
   if (BH) {
     std::memset(bh, 0, sizeof bh);
-    for (size_t i = 0; i < n; i++) { auto& h = bh[i & 1]; for (int k = 0; k < W; k++) h[k][bytes[i * W + k]]++; }
+    for (size_t i = 0; i < n; i++) { auto& h = bh[i & 1]; unrolled<W>([&](size_t k) __attribute__((always_inline)) { h[k][bytes[i * W + k]]++; }); }
   }
   if (DH) {
     std::memset(dh, 0, sizeof dh);
-    for (size_t j = 0; j < m; j++) { uint64_t z = zigzag(dsv(j)); auto& h = dh[j & 1]; for (int k = 0; k < W; k++) h[k][(z >> (8 * k)) & 255]++; }
+    for (size_t j = 0; j < m; j++) { uint64_t z = zigzag(dsv(j)); auto& h = dh[j & 1]; unrolled<W>([&](size_t k) __attribute__((always_inline)) { h[k][(z >> (8 * k)) & 255]++; }); }
   }
-  if (ON(RUNS)) {
+  if (PAGEENCODE_ON(RUNS)) {
     size_t cur = 1;
     for (size_t i = 1; i < n; i++) { bool eq = x[i] == x[i - 1]; runs += !eq; cur = eq ? cur + 1 : 1; maxrun = cur > maxrun ? cur : maxrun; }
   }
-  if (ON(DSIGN) || ON(DZ2)) { for (size_t i = 1; i + 1 < n; i++) same += (U)(x[i + 1] - x[i]) == (U)(x[i] - x[i - 1]); if (ON(DZ2)) z2 = same; }
-  if (ON(DSIGN)) {
+  if (PAGEENCODE_ON(DSIGN) || PAGEENCODE_ON(DZ2)) { for (size_t i = 1; i + 1 < n; i++) same += (U)(x[i + 1] - x[i]) == (U)(x[i] - x[i - 1]); if (PAGEENCODE_ON(DZ2)) z2 = same; }
+  if (PAGEENCODE_ON(DSIGN)) {
     if constexpr (W == 8) if (isf) {
       for (size_t i = 1; i < n; i++) {
         double da, db; std::memcpy(&da, &x[i - 1], 8); std::memcpy(&db, &x[i], 8);
@@ -489,13 +480,13 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
       flat = m - pos - neg;
     }
   }
-  if (ON(RANGE)) {
+  if (PAGEENCODE_ON(RANGE)) {
     for (size_t i = 1; i < n; i++) {
       int64_t b = sval(x[i]), d = sval((U)(x[i] - x[i - 1]));
       mn = b < mn ? b : mn; mx = b > mx ? b : mx; dmn = d < dmn ? d : dmn; dmx = d > dmx ? d : dmx;
     }
   }
-  if (ON(XOR)) {
+  if (PAGEENCODE_ON(XOR)) {
     uint64_t sl = 0, st = 0, sp = 0;
     for (size_t i = 1; i < n; i++) {
       uint64_t xr = (uint64_t)x[i] ^ (uint64_t)x[i - 1];
@@ -503,7 +494,7 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
     }
     lzs = (double)sl; tzs = (double)st; tops = (double)sp;
   }
-  if (ON(DBP)) {
+  if (PAGEENCODE_ON(DBP)) {
     uint64_t sb = 0;
     for (size_t j = 0; j < m; j++) {
       int64_t d = dsv(j); bmn = d < bmn ? d : bmn; bmx = d > bmx ? d : bmx;
@@ -513,7 +504,7 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
   }
   if (VT) {
     vcap = std::min(K ? K : n, n); s.vt.reset(vcap);
-    if (ON(VLZMODE)) { if (s.vdc.size() < n + 1) { s.vdc.assign(n + 1, 0); s.vds.assign(n + 1, 0); s.vgen = 0; } if (++s.vgen == 0) { std::fill(s.vds.begin(), s.vds.end(), 0u); s.vgen = 1; } }
+    if (PAGEENCODE_ON(VLZMODE)) { if (s.vdc.size() < n + 1) { s.vdc.assign(n + 1, 0); s.vds.assign(n + 1, 0); s.vgen = 0; } if (++s.vgen == 0) { std::fill(s.vds.begin(), s.vds.end(), 0u); s.vgen = 1; } }
     VTOut<U> o;
     vt(x, n, vcap, s, o);
     untracked = o.untracked; rep = o.rep; r1 = o.r1; r16 = o.r16; r256 = o.r256; r4k = o.r4k;
@@ -521,15 +512,15 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
   }
   if (DT) {
     s.dt.reset(n);
-    if (ON(DLZMODE)) { if (s.ddc.size() < n + 1) { s.ddc.assign(n + 1, 0); s.dds.assign(n + 1, 0); s.dgen = 0; } if (++s.dgen == 0) { std::fill(s.dds.begin(), s.dds.end(), 0u); s.dgen = 1; } }
+    if (PAGEENCODE_ON(DLZMODE)) { if (s.ddc.size() < n + 1) { s.ddc.assign(n + 1, 0); s.dds.assign(n + 1, 0); s.dgen = 0; } if (++s.dgen == 0) { std::fill(s.dds.begin(), s.dds.end(), 0u); s.dgen = 1; } }
     DTOut<U> o;
     dt(y, m, s, o);
     dcont = o.dcont; dcontw = o.dcontw; dstr = o.dstr; dbest = o.dbest; dbc = o.dbc;
   }
   if constexpr (W == 8) if (isf) {
-    if (ON(FSPEC)) for (size_t i = 0; i < n; i++) { double fv; std::memcpy(&fv, &x[i], 8); nonfin += !std::isfinite(fv); negz += fv == 0 && std::signbit(fv); }
-    if (ON(FINT)) for (size_t i = 0; i < n; i++) { double fv; std::memcpy(&fv, &x[i], 8); bool fin = std::isfinite(fv); integ += fin && fv == std::trunc(fv); f32 += fin && (double)(float)fv == fv; }
-    if (ON(FEXP)) {
+    if (PAGEENCODE_ON(FSPEC)) for (size_t i = 0; i < n; i++) { double fv; std::memcpy(&fv, &x[i], 8); nonfin += !std::isfinite(fv); negz += fv == 0 && std::signbit(fv); }
+    if (PAGEENCODE_ON(FINT)) for (size_t i = 0; i < n; i++) { double fv; std::memcpy(&fv, &x[i], 8); bool fin = std::isfinite(fv); integ += fin && fv == std::trunc(fv); f32 += fin && (double)(float)fv == fv; }
+    if (PAGEENCODE_ON(FEXP)) {
       uint64_t st = 0;
       for (size_t i = 0; i < n; i++) {
         uint64_t v = (uint64_t)x[i], e = (v >> 52) & 0x7ff; expbits[e >> 6] |= 1ull << (e & 63);
@@ -539,8 +530,8 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
     }
   }
   if (!isf) {
-    if (ON(IWID)) for (size_t i = 0; i < n; i++) { int64_t iv = sval(x[i]); f8 += iv >= -128 && iv < 128; f16 += iv >= -32768 && iv < 32768; fi32 += iv >= INT32_MIN && iv <= INT32_MAX; ng += iv < 0; }
-    if (ON(IDEC)) {
+    if (PAGEENCODE_ON(IWID)) for (size_t i = 0; i < n; i++) { int64_t iv = sval(x[i]); f8 += iv >= -128 && iv < 128; f16 += iv >= -32768 && iv < 32768; fi32 += iv >= INT32_MIN && iv <= INT32_MAX; ng += iv < 0; }
+    if (PAGEENCODE_ON(IDEC)) {
       uint64_t st = 0;
       for (size_t i = 0; i < n; i++) { int64_t iv = sval(x[i]); if (iv) { dnz++; int z = 0; while (z < 18 && iv % 10 == 0) { iv /= 10; z++; } st += z; } }
       dtz = (double)st;
@@ -554,78 +545,78 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
     for (int k = 0; k < W; k++) {
       uint32_t c[256];
       for (int j = 0; j < 256; j++) { c[j] = bh[0][k][j] + bh[1][k][j]; pool[j] += c[j]; }   // fused: measured faster than skipping pool
-      if (ON(PL_SUM) || ON(PL_PER)) h[k] = entropy(c, 256, (uint32_t)n);                  // per-plane entropies only when used
+      if (PAGEENCODE_ON(PL_SUM) || PAGEENCODE_ON(PL_PER)) h[k] = entropy(c, 256, (uint32_t)n);                  // per-plane entropies only when used
     }
-    if (ON(PL_SUM)) {
+    if (PAGEENCODE_ON(PL_SUM)) {
       float sm = 0, lo = 1e9f, hi = 0; int cst = 0;
       for (int k = 0; k < W; k++) { sm += h[k]; lo = std::min(lo, h[k]); hi = std::max(hi, h[k]); cst += h[k] == 0; }
       put(PL_SUM, 0, sm / W); put(PL_SUM, 1, lo); put(PL_SUM, 2, hi); put(PL_SUM, 3, cst);
     }
-    if (ON(PL_POOL)) put(PL_POOL, 0, entropy(pool, 256, (uint32_t)(n * W)));
-    if (ON(PL_PER)) for (int k = W - 1, j = 0; k >= 0; k--, j++) put(PL_PER, j, h[k]);
+    if (PAGEENCODE_ON(PL_POOL)) put(PL_POOL, 0, entropy(pool, 256, (uint32_t)(n * W)));
+    if (PAGEENCODE_ON(PL_PER)) for (int k = W - 1, j = 0; k >= 0; k--, j++) put(PL_PER, j, h[k]);
   }
   if (n > 1) {
-    if (ON(RUNS)) { put(RUNS, 0, std::log2(nn / runs)); put(RUNS, 1, std::log2((double)maxrun)); }
-    if (ON(DSIGN)) { put(DSIGN, 0, pos / m1); put(DSIGN, 1, flat / m1); put(DSIGN, 2, neg / m1); put(DSIGN, 3, n > 2 ? same / (m1 - 1) : 0); put(DSIGN, 4, pos == 0 || neg == 0); }
-    if (ON(RANGE)) { put(RANGE, 0, std::log2((double)((uint64_t)mx - (uint64_t)mn) + 1)); put(RANGE, 1, std::log2((double)((uint64_t)dmx - (uint64_t)dmn) + 1)); }
-    if (ON(XOR)) { put(XOR, 0, xz / m1); put(XOR, 1, nnz ? lzs / nnz : NA); put(XOR, 2, nnz ? tzs / nnz : NA); put(XOR, 3, (tops + xz * W) / m1); }
+    if (PAGEENCODE_ON(RUNS)) { put(RUNS, 0, std::log2(nn / runs)); put(RUNS, 1, std::log2((double)maxrun)); }
+    if (PAGEENCODE_ON(DSIGN)) { put(DSIGN, 0, pos / m1); put(DSIGN, 1, flat / m1); put(DSIGN, 2, neg / m1); put(DSIGN, 3, n > 2 ? same / (m1 - 1) : 0); put(DSIGN, 4, pos == 0 || neg == 0); }
+    if (PAGEENCODE_ON(RANGE)) { put(RANGE, 0, std::log2((double)((uint64_t)mx - (uint64_t)mn) + 1)); put(RANGE, 1, std::log2((double)((uint64_t)dmx - (uint64_t)dmn) + 1)); }
+    if (PAGEENCODE_ON(XOR)) { put(XOR, 0, xz / m1); put(XOR, 1, nnz ? lzs / nnz : NA); put(XOR, 2, nnz ? tzs / nnz : NA); put(XOR, 3, (tops + xz * W) / m1); }
   }
   if (DH) if (n > 2) {
     uint32_t pool[256] = {0}; float lo = 1e9f, hi = 0, sm = 0;
     for (int k = 0; k < W; k++) {
       uint32_t c[256];
       for (int j = 0; j < 256; j++) { c[j] = dh[0][k][j] + dh[1][k][j]; pool[j] += c[j]; }
-      if (ON(DPL_SUM)) { float h = entropy(c, 256, (uint32_t)(n - 1)); sm += h; lo = std::min(lo, h); hi = std::max(hi, h); }
+      if (PAGEENCODE_ON(DPL_SUM)) { float h = entropy(c, 256, (uint32_t)(n - 1)); sm += h; lo = std::min(lo, h); hi = std::max(hi, h); }
     }
-    if (ON(DPL_SUM)) { put(DPL_SUM, 0, sm / W); put(DPL_SUM, 1, lo); put(DPL_SUM, 2, hi); }
-    if (ON(DPL_POOL)) put(DPL_POOL, 0, entropy(pool, 256, (uint32_t)((n - 1) * W)));
+    if (PAGEENCODE_ON(DPL_SUM)) { put(DPL_SUM, 0, sm / W); put(DPL_SUM, 1, lo); put(DPL_SUM, 2, hi); }
+    if (PAGEENCODE_ON(DPL_POOL)) put(DPL_POOL, 0, entropy(pool, 256, (uint32_t)((n - 1) * W)));
   }
-  if (ON(DBP)) if (n > 2) { if (inb) { dbits += bits64((uint64_t)bmx - (uint64_t)bmn); blocks++; } put(DBP, 0, blocks ? dbits / blocks : NA); }
-  if (ON(DZ2)) if (n > 2) put(DZ2, 0, z2 / (nn - 2));
+  if (PAGEENCODE_ON(DBP)) if (n > 2) { if (inb) { dbits += bits64((uint64_t)bmx - (uint64_t)bmn); blocks++; } put(DBP, 0, blocks ? dbits / blocks : NA); }
+  if (PAGEENCODE_ON(DZ2)) if (n > 2) put(DZ2, 0, z2 / (nn - 2));
   if (VT) {
     double ndv = (double)s.vt.size + untracked;
-    if (ON(VDIST)) { put(VDIST, 0, std::log2(ndv)); put(VDIST, 1, ndv / nn); }
-    if (ON(VCOUNT)) {
+    if (PAGEENCODE_ON(VDIST)) { put(VDIST, 0, std::log2(ndv)); put(VDIST, 1, ndv / nn); }
+    if (PAGEENCODE_ON(VCOUNT)) {
       uint32_t top = 0; double sc = 0;
       for (size_t i = 0; i <= s.vt.mask; i++) if (s.vt.stamp(i) == s.vt.gen) { top = std::max(top, s.vt.cnt(i)); sc += clog2(s.vt.cnt(i)); }
       put(VCOUNT, 0, top / nn); put(VCOUNT, 1, std::log2(nn) - sc / nn);       // untracked values count as singletons
     }
-    if (ON(VREP)) { put(VREP, 0, rep / nn); put(VREP, 1, r1 / nn); put(VREP, 2, r16 / nn); put(VREP, 3, r256 / nn); put(VREP, 4, r4k / nn); }
-    if (ON(VDICT)) { double ib = ndv > 1 ? std::ceil(std::log2(ndv)) : 0; put(VDICT, 0, std::log2((ndv * W * 8 + nn * ib) / (nn * W * 8))); }
-    if (ON(VLZ)) { put(VLZ, 0, vcont / m1); put(VLZ, 1, vcontw / m1); put(VLZ, 2, vstr ? std::log2((double)vcont / vstr + 1) : 0); }
-    if (ON(VLZMODE)) { put(VLZMODE, 0, vbest ? std::log2((double)vbest) : 0); put(VLZMODE, 1, vbc / nn); }
+    if (PAGEENCODE_ON(VREP)) { put(VREP, 0, rep / nn); put(VREP, 1, r1 / nn); put(VREP, 2, r16 / nn); put(VREP, 3, r256 / nn); put(VREP, 4, r4k / nn); }
+    if (PAGEENCODE_ON(VDICT)) { double ib = ndv > 1 ? std::ceil(std::log2(ndv)) : 0; put(VDICT, 0, std::log2((ndv * W * 8 + nn * ib) / (nn * W * 8))); }
+    if (PAGEENCODE_ON(VLZ)) { put(VLZ, 0, vcont / m1); put(VLZ, 1, vcontw / m1); put(VLZ, 2, vstr ? std::log2((double)vcont / vstr + 1) : 0); }
+    if (PAGEENCODE_ON(VLZMODE)) { put(VLZMODE, 0, vbest ? std::log2((double)vbest) : 0); put(VLZMODE, 1, vbc / nn); }
   }
   if (DT) if (n > 3) {
     double md = n - 2.0;
-    if (ON(DLZ)) { put(DLZ, 0, dcont / md); put(DLZ, 1, dcontw / md); put(DLZ, 2, dstr ? std::log2((double)dcont / dstr + 1) : 0); }
-    if (ON(DLZMODE)) { put(DLZMODE, 0, dbest ? std::log2((double)dbest) : 0); put(DLZMODE, 1, dbc / (nn - 1)); }
-    if (ON(DDIST)) {
+    if (PAGEENCODE_ON(DLZ)) { put(DLZ, 0, dcont / md); put(DLZ, 1, dcontw / md); put(DLZ, 2, dstr ? std::log2((double)dcont / dstr + 1) : 0); }
+    if (PAGEENCODE_ON(DLZMODE)) { put(DLZMODE, 0, dbest ? std::log2((double)dbest) : 0); put(DLZMODE, 1, dbc / (nn - 1)); }
+    if (PAGEENCODE_ON(DDIST)) {
       double sc = 0; for (size_t i = 0; i <= s.dt.mask; i++) if (s.dt.stamp(i) == s.dt.gen) sc += clog2(s.dt.cnt(i));
       put(DDIST, 0, std::log2((double)s.dt.size)); put(DDIST, 1, std::log2(nn - 1) - sc / (nn - 1));
     }
   }
-  if (ON(LAGV)) if (n > 3) bestlag(x, n, lagv, out + slot_offset(LAGV));
-  if (ON(LAGD)) if (n > 3) bestlag(s.delta.data(), n - 1, lagd, out + slot_offset(LAGD));
+  if (PAGEENCODE_ON(LAGV)) if (n > 3) bestlag(x, n, lagv, out + slot_offset(LAGV));
+  if (PAGEENCODE_ON(LAGD)) if (n > 3) bestlag(s.delta.data(), n - 1, lagd, out + slot_offset(LAGD));
   if constexpr (W == 8) if (isf) {
-    if (ON(FSPEC)) { put(FSPEC, 0, nonfin / nn); put(FSPEC, 1, negz / nn); }
-    if (ON(FINT)) { put(FINT, 0, integ / nn); put(FINT, 1, f32 / nn); }
-    if (ON(FEXP)) { int e = 0; for (uint64_t b : expbits) e += __builtin_popcountll(b); put(FEXP, 0, e); put(FEXP, 1, mz / nn); put(FEXP, 2, nzm ? mtz / nzm : NA); }
-    if (ON(ALP)) alp((const uint64_t*)x, n, out + slot_offset(ALP));
+    if (PAGEENCODE_ON(FSPEC)) { put(FSPEC, 0, nonfin / nn); put(FSPEC, 1, negz / nn); }
+    if (PAGEENCODE_ON(FINT)) { put(FINT, 0, integ / nn); put(FINT, 1, f32 / nn); }
+    if (PAGEENCODE_ON(FEXP)) { int e = 0; for (uint64_t b : expbits) e += __builtin_popcountll(b); put(FEXP, 0, e); put(FEXP, 1, mz / nn); put(FEXP, 2, nzm ? mtz / nzm : NA); }
+    if (PAGEENCODE_ON(ALP)) alp((const uint64_t*)x, n, out + slot_offset(ALP));
   }
   if (!isf) {
-    if (ON(IWID)) { put(IWID, 0, f8 / nn); put(IWID, 1, f16 / nn); put(IWID, 2, fi32 / nn); put(IWID, 3, ng / nn); }
-    if (ON(IDEC)) put(IDEC, 0, dnz ? dtz / dnz : NA);
+    if (PAGEENCODE_ON(IWID)) { put(IWID, 0, f8 / nn); put(IWID, 1, f16 / nn); put(IWID, 2, fi32 / nn); put(IWID, 3, ng / nn); }
+    if (PAGEENCODE_ON(IDEC)) put(IDEC, 0, dnz ? dtz / dnz : NA);
   }
-  if (ON(PRB_PLAIN)) probe(s, (const uint8_t*)x, n * W, n * W, level, out + slot_offset(PRB_PLAIN));
-  if (ON(PRB_BSS)) {
+  if (PAGEENCODE_ON(PRB_PLAIN)) probe(s, (const uint8_t*)x, n * W, n * W, level, out + slot_offset(PRB_PLAIN));
+  if (PAGEENCODE_ON(PRB_BSS)) {
     s.tr.resize(n * W);
     bss_split<W>(bytes, n, s.tr.data());
     probe_planes(s, s.tr.data(), n, W, level, out + slot_offset(PRB_BSS));
   }
-  if (!isf) if (ON(PRB_DBP)) { codec::dbp_encode<std::make_signed_t<U>>((const std::make_signed_t<U>*)x, n, s.enc2); probe(s, s.enc2.data(), s.enc2.size(), n * W, level, out + slot_offset(PRB_DBP)); }
-  if (ON(PRB_DICT)) dict_probe(s, x, n, level, out + slot_offset(PRB_DICT));
-#undef ANY
-#undef ON
+  if (!isf) if (PAGEENCODE_ON(PRB_DBP)) { codec::dbp_encode<std::make_signed_t<U>>((const std::make_signed_t<U>*)x, n, s.enc2); probe(s, s.enc2.data(), s.enc2.size(), n * W, level, out + slot_offset(PRB_DBP)); }
+  if (PAGEENCODE_ON(PRB_DICT)) dict_probe(s, x, n, level, out + slot_offset(PRB_DICT));
+#undef PAGEENCODE_ANY
+#undef PAGEENCODE_ON
 }
 
 template <class U>

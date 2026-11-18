@@ -1,4 +1,4 @@
-// Seed corpora for the fuzz targets: seeds DIR [MODEL_FILE ...] writes DIR/{decode,roundtrip,encode,model}/.
+// Seed corpora for the fuzz targets: seeds DIR [MODEL_FILE ...] writes DIR/{decode,roundtrip,encode,model,chunk}/.
 #include "../gen.hpp"
 #include <cstdio>
 #include <fstream>
@@ -25,6 +25,20 @@ int main(int argc, char** argv) {
     }
     std::vector<uint8_t> m; put(m, uint64_t(k), 1); put(m, nulls, 1); m.insert(m.end(), p.values(), p.values() + (p.n_rows - p.n_nulls) * value_width(PhysicalType(t)));
     write(dir + "/encode/" + std::to_string(k), m);
+  }
+  // chunk: 1-4 pages of one type (distributions and sizes vary), mixed encodings with dictionaries and model picks
+  int c = 0;
+  for (int t = 0; t < 3; t++) for (int combo = 0; combo < 24; combo++) {
+    const int pages = 1 + combo % 4;
+    std::vector<uint8_t> s; put(s, t, 1); put(s, pages - 1, 1);
+    for (int q = 0; q < pages; q++) {
+      const gen::TestPage p = gen::page(PhysicalType(t), (combo + q) % gen::NDIST, q % 2 ? 2000 : 300, 0, false, uint64_t(1000 + ++c));
+      const int enc = (combo + 3 * q) % 8;   // 3, 4: dictionaries; 6, 7: a model, when given
+      const size_t n = p.n_rows - p.n_nulls;
+      put(s, enc, 1); put(s, (combo >> 2) & 1, 1); put(s, n, 2);
+      s.insert(s.end(), p.values(), p.values() + n * value_width(PhysicalType(t)));
+    }
+    write(dir + "/chunk/" + std::to_string(c), s);
   }
   for (int a = 2; a < argc; a++) {   // models: decompressed
     std::ifstream f(argv[a], std::ios::binary); const std::vector<uint8_t> z((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

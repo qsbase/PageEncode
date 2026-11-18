@@ -60,6 +60,19 @@ using Bytes = std::vector<uint8_t, NoInit<uint8_t>>;
 #define PAGEENCODE_X86_DISPATCH 0
 #endif
 #define PAGEENCODE_INLINE inline __attribute__((always_inline))
+// f(0), f(1), ..., f(N - 1) as straight-line code (a pack expansion), for short fixed loops inside hot kernels: pass
+// a lambda marked always_inline. GCC at -O2, and clang for arm64 at -O2 and -O3, do not unroll such loops, and what the
+// loop indexes (registers, counters) then stays in memory.
+template <class F, size_t... J>
+PAGEENCODE_INLINE void unrolled(F&& f, std::index_sequence<J...>) { (f(J), ...); }
+template <size_t N, class F>
+PAGEENCODE_INLINE void unrolled(F&& f) { unrolled(f, std::make_index_sequence<N>{}); }
+
+// __builtin_shufflevector (clang, GCC 12+), for the kernels written with vector extensions; without it they fall back
+// to scalar code.
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)
+#define PAGEENCODE_SHUFFLE __builtin_shufflevector
+#endif
 
 inline bool use_avx2() {
 #if PAGEENCODE_X86_DISPATCH

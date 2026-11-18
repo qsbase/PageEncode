@@ -5,3 +5,4 @@
 #include "model.hpp"
 #include "encoder.hpp"
 #include "decoder.hpp"
+#include "hybrid.hpp"

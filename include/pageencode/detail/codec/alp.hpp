@@ -54,40 +54,120 @@ PAGEENCODE_INLINE bool alp_one(double v, int e, int f, int64_t& out) {
     return true;
 }
 
-// Branch-free pass: r[j] and flags exc[j], where bit 0 means outside the fast
-// range (retry on the scalar path) and bit 1 means no round trip.
-PAGEENCODE_INLINE void alp_fast(const double* __restrict s, size_t m, int e, int f, int64_t* __restrict r,
-                     uint64_t* __restrict exc) {
+// Two lanes (SSE2, NEON) in the plain copies, four in the AVX2 copies; per lane the same operations as
+// the scalar code that follows each loop, so the bytes are the same.
+typedef double alp_d2 __attribute__((vector_size(16)));
+typedef uint64_t alp_u2 __attribute__((vector_size(16)));
+typedef int64_t alp_i2 __attribute__((vector_size(16)));
+template <bool A>
+struct AlpLanes { using D = alp_d2; using U = alp_u2; using I = alp_i2; };
+#if PAGEENCODE_X86_DISPATCH
+typedef double alp_d4 __attribute__((vector_size(32)));
+typedef uint64_t alp_u4 __attribute__((vector_size(32)));
+typedef int64_t alp_i4 __attribute__((vector_size(32)));
+template <>
+struct AlpLanes<true> { using D = alp_d4; using U = alp_u4; using I = alp_i4; };
+#endif
+// Signed 64-bit lane compares in one instruction: the AVX2 copies, arm64, x86 built with SSE4.2. Baseline x86-64 has
+// none, and there the minimum and maximum are scalar.
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SSE4_2__)
+template <bool A> constexpr bool alp_vector_minmax = A;
+#else
+template <bool A> constexpr bool alp_vector_minmax = true;
+#endif
+
+// One pass over m values under (e, f): r[j] and the flags exc[j] (bit 0: outside the fast range, retry on the scalar
+// path; bit 1: no round trip). Returns how many values have a flag. A: the AVX2 copy.
+template <bool A>
+PAGEENCODE_INLINE size_t alp_scan(const double* __restrict s, size_t m, int e, int f, int64_t* __restrict r,
+                                  uint64_t* __restrict exc) {
+    using D = typename AlpLanes<A>::D; using U = typename AlpLanes<A>::U; using I = typename AlpLanes<A>::I;
+    constexpr size_t L = sizeof(D) / 8;
     const double a = F10[e], b = IF10[f], c = F10[f], d = IF10[e];
-    const uint64_t mbits = dbits(alp_magic);
-    for (size_t j = 0; j < m; ++j) {
+    const uint64_t mbits = dbits(alp_magic), absmask = ~(uint64_t(1) << 63);
+    I usable = I{};   // minus the count of values without a flag
+    size_t j = 0;
+    for (const size_t whole = m - m % L; j < whole; j += L) {   // (an end computed once: clang's loop is shorter)
+        D v;
+        std::memcpy(&v, s + j, sizeof v);
+        const D x = v * a * b;
+        const I in = (D)((U)x & absmask) < alp_fast_limit;   // all ones inside the fast range; 0 for NaN and Inf
+        const D y = (D)((U)x & (U)in) + alp_magic;
+        const D back = (y - alp_magic) * c * d;
+        const I ok = in & ((U)back == (U)v);                 // in range and a round trip: all ones
+        const I ri = (I)((U)y - mbits);
+        // 1 outside the range, 2 inside it without a round trip, 0 when usable: with all ones as -1, 2 ok - in + 1
+        const U ex = (U)(ok + ok - in) + 1;
+        std::memcpy(r + j, &ri, sizeof ri);
+        std::memcpy(exc + j, &ex, sizeof ex);
+        usable += ok;
+    }
+    size_t flagged = j;
+    for (size_t k = 0; k < L; ++k) flagged += size_t(usable[k]);
+    for (; j < m; ++j) {   // the last m % L values: the same steps, one value at a time
         const double v = s[j];
         const double x = v * a * b;
-        const uint64_t in = uint64_t(std::fabs(x) < alp_fast_limit);  // 0 for NaN and Inf
+        const uint64_t in = uint64_t(std::fabs(x) < alp_fast_limit);
         const double y = bitsd(dbits(x) & (uint64_t(0) - in)) + alp_magic;
         const double back = (y - alp_magic) * c * d;
         const uint64_t bad = uint64_t(dbits(back) != dbits(v));
         r[j] = int64_t(dbits(y) - mbits);
         exc[j] = (in ^ 1) | ((in & bad) << 1);
+        flagged += exc[j] != 0;
+    }
+    return flagged;
+}
+
+// The minimum and maximum of r[0, m), into mn and mx (which hold the range so far): with exc, of the values whose
+// flags are 0 only. Where 64-bit lanes compare, four independent pairs of running vectors: a minimum is a compare
+// and a select on the one before, five cycles in a chain, and one pair would bound the loop.
+template <bool A>
+PAGEENCODE_INLINE void alp_range(const int64_t* r, const uint64_t* exc, size_t m, int64_t& mn, int64_t& mx) {
+    size_t j = 0;
+    if constexpr (alp_vector_minmax<A>) {
+        using U = typename AlpLanes<A>::U; using I = typename AlpLanes<A>::I;
+        constexpr size_t L = sizeof(I) / 8, K = 4;
+        const I mn0 = I{} + mn, mx0 = I{} + mx;
+        I mnv[K] = {mn0, mn0, mn0, mn0}, mxv[K] = {mx0, mx0, mx0, mx0};
+        const auto step = [&](size_t at, size_t k) __attribute__((always_inline)) {
+            I x;
+            std::memcpy(&x, r + at, sizeof x);
+            I lt = x < mnv[k], gt = x > mxv[k];
+            if (exc) {
+                U ex;
+                std::memcpy(&ex, exc + at, sizeof ex);
+                const I ok = ex == 0;
+                lt &= ok;
+                gt &= ok;
+            }
+            mnv[k] = (x & lt) | (mnv[k] & ~lt);
+            mxv[k] = (x & gt) | (mxv[k] & ~gt);
+        };
+        for (const size_t whole = m - m % (K * L); j < whole; j += K * L)
+            unrolled<K>([&](size_t k) __attribute__((always_inline)) { step(j + k * L, k); });
+        for (const size_t whole = m - m % L; j < whole; j += L) step(j, 0);
+        unrolled<K>([&](size_t k) __attribute__((always_inline)) {
+            for (size_t i = 0; i < L; ++i) {
+                mn = mnv[k][i] < mn ? mnv[k][i] : mn;
+                mx = mxv[k][i] > mx ? mxv[k][i] : mx;
+            }
+        });
+    }
+    for (; j < m; ++j) {
+        if (exc && exc[j]) continue;
+        mn = r[j] < mn ? r[j] : mn;
+        mx = r[j] > mx ? r[j] : mx;
     }
 }
 
 // Exact bits for m contiguous values under (e, f): bit_width * m + 80 per
 // exception (16-bit position + 64-bit value).
+template <bool A>
 PAGEENCODE_INLINE double alp_cost(const double* s, size_t m, int e, int f, int64_t* r, uint64_t* exc) {
-    alp_fast(s, m, e, f, r, exc);
+    const size_t flagged = alp_scan<A>(s, m, e, f, r, exc);
     int64_t mn = std::numeric_limits<int64_t>::max(), mx = std::numeric_limits<int64_t>::min();
-    uint64_t flagged = 0;
-    const uint64_t top = uint64_t(std::numeric_limits<int64_t>::max()), bottom = ~top;
-    for (size_t j = 0; j < m; ++j) {
-        const uint64_t ok = uint64_t(0) - uint64_t(exc[j] == 0);  // all ones when usable
-        const int64_t lo = int64_t((uint64_t(r[j]) & ok) | (top & ~ok));
-        const int64_t hi = int64_t((uint64_t(r[j]) & ok) | (bottom & ~ok));
-        mn = lo < mn ? lo : mn;
-        mx = hi > mx ? hi : mx;
-        flagged += 1 - (ok & 1);
-    }
-    size_t n_exc = size_t(flagged);
+    alp_range<A>(r, exc, m, mn, mx);
+    size_t n_exc = flagged;
     if (flagged) {
         for (size_t j = 0; j < m; ++j) {
             int64_t value;
@@ -121,6 +201,7 @@ PAGEENCODE_INLINE size_t alp_sample(const double* v, size_t count, size_t want, 
     return m;
 }
 
+template <bool A>
 PAGEENCODE_INLINE void alp_choose_combos(const double* v, size_t n, AlpScratch& s) {
     const size_t nv = (n + alp_vector - 1) / alp_vector;
     const size_t sampled = std::min(alp_l1_vectors, nv);
@@ -136,7 +217,7 @@ PAGEENCODE_INLINE void alp_choose_combos(const double* v, size_t n, AlpScratch& 
         int be = 0, bf = 0;
         for (int e = alp_max_e; e >= 0; --e) {
             for (int f = e; f >= 0; --f) {
-                const double c = alp_cost(s.sample.data(), m, e, f, s.ints.data(), s.exc.data());
+                const double c = alp_cost<A>(s.sample.data(), m, e, f, s.ints.data(), s.exc.data());
                 cost_sum[size_t(e * (alp_max_e + 1) + f)] += c;
                 if (c < best) {
                     best = c;
@@ -170,21 +251,23 @@ PAGEENCODE_INLINE void alp_choose_combos(const double* v, size_t n, AlpScratch& 
     if (s.combos.empty()) s.combos.emplace_back(0, 0);
 }
 
+template <bool A>
 PAGEENCODE_INLINE void alp_encode_vector(const double* v, size_t count, int e, int f, AlpScratch& s, Bytes& out) {
     s.ints.resize(count);
     s.exc.resize(count);
     s.exc_pos.clear();
     s.exc_val.clear();
-    alp_fast(v, count, e, f, s.ints.data(), s.exc.data());
-    for (size_t j = 0; j < count; ++j) {
-        if (!s.exc[j]) continue;
-        int64_t r;
-        if (!(s.exc[j] & 2) && alp_one(v[j], e, f, r)) {
-            s.ints[j] = r;
-            s.exc[j] = 0;
-        } else {
-            s.exc_pos.push_back(uint16_t(j));
-            s.exc_val.push_back(v[j]);
+    if (alp_scan<A>(v, count, e, f, s.ints.data(), s.exc.data())) {   // only then is there anything to retry or store
+        for (size_t j = 0; j < count; ++j) {
+            if (!s.exc[j]) continue;
+            int64_t r;
+            if (!(s.exc[j] & 2) && alp_one(v[j], e, f, r)) {
+                s.ints[j] = r;
+                s.exc[j] = 0;
+            } else {
+                s.exc_pos.push_back(uint16_t(j));
+                s.exc_val.push_back(v[j]);
+            }
         }
     }
     if (!s.exc_pos.empty()) {
@@ -197,14 +280,25 @@ PAGEENCODE_INLINE void alp_encode_vector(const double* v, size_t count, int e, i
         for (uint16_t j : s.exc_pos) s.ints[j] = placeholder;
     }
     int64_t mn = std::numeric_limits<int64_t>::max(), mx = std::numeric_limits<int64_t>::min();
-    for (size_t j = 0; j < count; ++j) {
-        mn = std::min(mn, s.ints[j]);
-        mx = std::max(mx, s.ints[j]);
-    }
+    alp_range<A>(s.ints.data(), nullptr, count, mn, mx);
     if (!count) mn = mx = 0;
     const int bw = bits_for(uint64_t(mx) - uint64_t(mn));
     s.rel.resize(count);
-    for (size_t j = 0; j < count; ++j) s.rel[j] = uint64_t(s.ints[j]) - uint64_t(mn);
+    {
+        using U = typename AlpLanes<A>::U;
+        constexpr size_t L = sizeof(U) / 8;
+        const int64_t* __restrict ints = s.ints.data();
+        uint64_t* __restrict rel = s.rel.data();
+        const uint64_t base = uint64_t(mn);
+        size_t j = 0;
+        for (const size_t whole = count - count % L; j < whole; j += L) {
+            U x;
+            std::memcpy(&x, ints + j, sizeof x);
+            x -= base;
+            std::memcpy(rel + j, &x, sizeof x);
+        }
+        for (; j < count; ++j) rel[j] = uint64_t(ints[j]) - base;
+    }
     out.push_back(uint8_t(e));
     out.push_back(uint8_t(f));
     put_le<uint16_t>(out, uint16_t(s.exc_pos.size()));
@@ -227,6 +321,7 @@ PAGEENCODE_INLINE void alp_encode_vector(const double* v, size_t count, int e, i
     }
 }
 
+template <bool A>
 PAGEENCODE_INLINE void alp_encode_body(const double* v, size_t n, AlpScratch& s, Bytes& out) {
     out.clear();
     out.push_back(0);  // compression_mode: ALP
@@ -236,7 +331,7 @@ PAGEENCODE_INLINE void alp_encode_body(const double* v, size_t n, AlpScratch& s,
     const size_t nv = (n + alp_vector - 1) / alp_vector;
     const size_t offsets_at = out.size();
     out.resize(offsets_at + nv * 4);
-    alp_choose_combos(v, n, s);
+    alp_choose_combos<A>(v, n, s);
     s.r.resize(alp_vector);
     s.exc2.resize(alp_vector);
     for (size_t k = 0; k < nv; ++k) {
@@ -246,7 +341,7 @@ PAGEENCODE_INLINE void alp_encode_body(const double* v, size_t n, AlpScratch& s,
             const size_t m = alp_sample(v + first, count, alp_l2_values, s.sample);
             double best = std::numeric_limits<double>::infinity();
             for (const auto& c : s.combos) {
-                const double cost = alp_cost(s.sample.data(), m, c.first, c.second, s.r.data(), s.exc2.data());
+                const double cost = alp_cost<A>(s.sample.data(), m, c.first, c.second, s.r.data(), s.exc2.data());
                 if (cost < best) {
                     best = cost;
                     e = c.first;
@@ -256,13 +351,13 @@ PAGEENCODE_INLINE void alp_encode_body(const double* v, size_t n, AlpScratch& s,
         }
         const uint32_t offset = uint32_t(out.size() - offsets_at);
         std::memcpy(out.data() + offsets_at + k * 4, &offset, 4);
-        alp_encode_vector(v + first, count, e, f, s, out);
+        alp_encode_vector<A>(v + first, count, e, f, s, out);
     }
 }
 
-inline void alp_encode_plain(const double* v, size_t n, AlpScratch& s, Bytes& out) { alp_encode_body(v, n, s, out); }
+inline void alp_encode_plain(const double* v, size_t n, AlpScratch& s, Bytes& out) { alp_encode_body<false>(v, n, s, out); }
 #if PAGEENCODE_X86_DISPATCH
-PAGEENCODE_AVX2 inline void alp_encode_avx2(const double* v, size_t n, AlpScratch& s, Bytes& out) { alp_encode_body(v, n, s, out); }
+PAGEENCODE_AVX2 inline void alp_encode_avx2(const double* v, size_t n, AlpScratch& s, Bytes& out) { alp_encode_body<true>(v, n, s, out); }
 #endif
 inline void alp_encode(const double* v, size_t n, AlpScratch& s, Bytes& out) {
 #if PAGEENCODE_X86_DISPATCH

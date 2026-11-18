@@ -92,80 +92,53 @@ inline U order_key(U bits, bool is_float) {
     return (bits & sign) ? U(~bits) : U(bits | sign);
 }
 
-inline void hybrid_encode(const uint32_t* idx, size_t n, int w, Bytes& out) {
-    constexpr size_t literal_cap = 504;
-    uint32_t lit[literal_cap + 32];
-    size_t lit_n = 0;
+// ids [s, t) as literal runs of at most 63 groups of 8, packed 32 at a time straight from idx; the last group of the
+// stretch is padded with 0s.
+inline void hybrid_literals(const uint32_t* idx, size_t s, size_t t, int w, Bytes& out) {
     const auto& pack = pack_table<uint32_t>();
-    const size_t value_bytes = (size_t(w) + 7) / 8;
-    auto flush = [&]() {
-        if (!lit_n) return;
-        while (lit_n % 8) lit[lit_n++] = 0;
-        put_var(out, (uint64_t(lit_n / 8) << 1) | 1);
+    while (s < t) {
+        const size_t m = std::min<size_t>(504, t - s), groups = (m + 7) / 8;
+        put_var(out, (uint64_t(groups) << 1) | 1);
         const size_t at = out.size();
-        out.resize(at + lit_n / 8 * size_t(w));
+        out.resize(at + groups * size_t(w));
         uint8_t* p = out.data() + at;
         size_t j = 0;
-        for (; j + 32 <= lit_n; j += 32) p = pack[size_t(w)](lit + j, p);
-        if (j < lit_n) {
+        for (; j + 32 <= m; j += 32) p = pack[size_t(w)](idx + s + j, p);
+        if (j < m) {
             uint32_t tmp[32] = {};
-            std::copy(lit + j, lit + lit_n, tmp);
+            std::copy(idx + s + j, idx + s + m, tmp);
             uint8_t buf[4 * 32 + 8];
             pack[size_t(w)](tmp, buf);
-            std::memcpy(p, buf, (lit_n - j) * size_t(w) / 8);
+            std::memcpy(p, buf, (groups * 8 - j) * size_t(w) / 8);
         }
-        lit_n = 0;
-    };
-    size_t i = 0, next_check = 0;
-    while (i < n) {
-        // Fast path: 32 values with no two equal neighbours (idx[i..i+32]) are all runs of one, so they join the
-        // literals exactly as the per-value steps below would. Branch-free check, then block copies up to the cap.
-        if (i >= next_check && i + 32 < n) {
-            uint32_t eq = 0;
-            for (size_t k = 0; k < 32; ++k) eq |= uint32_t(idx[i + k] == idx[i + k + 1]);
-            if (!eq) {
-                size_t k = 0;
-                while (k < 32) {
-                    const size_t take = std::min<size_t>(32 - k, literal_cap - lit_n);
-                    std::memcpy(lit + lit_n, idx + i + k, take * 4);
-                    lit_n += take;
-                    k += take;
-                    if (lit_n == literal_cap) flush();
-                }
-                i += 32;
-                continue;
-            }
-            next_check = i + 32;  // a run nearby: per-value steps for this stretch
-        }
-        const uint32_t value = idx[i];
-        if (i + 1 < n && idx[i + 1] != value) {  // a run of one joins the literals
-            lit[lit_n++] = value;
-            if (lit_n == literal_cap) flush();
-            ++i;
-            continue;
-        }
-        size_t end = i + 1;
-        while (end < n && idx[end] == value) ++end;
-        size_t run = end - i;
-        if (lit_n % 8) {  // finish the open literal group first
-            const size_t take = std::min(run, 8 - lit_n % 8);
-            for (size_t t = 0; t < take; ++t) lit[lit_n++] = value;
-            run -= take;
-            if (lit_n == literal_cap) flush();
-        }
-        if (run >= 8) {
-            flush();
-            put_var(out, uint64_t(run) << 1);
-            for (size_t b = 0; b < value_bytes; ++b) out.push_back(uint8_t(value >> (8 * b)));
-        } else {
-            for (size_t t = 0; t < run; ++t) {
-                lit[lit_n++] = value;
-                if (lit_n == literal_cap) flush();
-            }
-        }
-        i = end;
+        s += m;
     }
-    flush();
+}
+
+inline void hybrid_encode(const uint32_t* idx, size_t n, int w, Bytes& out) {
+    const size_t value_bytes = (size_t(w) + 7) / 8;
+    size_t last = 0, k = 0;   // last: the end of the last RLE run (literals since then start there)
+    while (k + 4 <= n) {
+        if (idx[k] != idx[k + 1] || idx[k] != idx[k + 2] || idx[k] != idx[k + 3]) { k += 4; continue; }
+        const uint32_t v = idx[k];
+        size_t a = k, e = k + 4;   // the whole run [a, e)
+        while (a > last && idx[a - 1] == v) --a;
+        for (; e + 8 <= n; e += 8) {   // long runs 8 ids at a time (a fixed-length compare that vectorizes)
+            uint32_t diff = 0;
+            for (size_t j = 0; j < 8; ++j) diff |= idx[e + j] ^ v;
+            if (diff) break;
+        }
+        while (e < n && idx[e] == v) ++e;
+        const size_t len = e - a, open = (a - last) % 8, take = open ? std::min(len, 8 - open) : 0;
+        if (len - take >= 8) {
+            hybrid_literals(idx, last, a + take, w, out);
+            put_var(out, uint64_t(len - take) << 1);
+            for (size_t b = 0; b < value_bytes; ++b) out.push_back(uint8_t(v >> (8 * b)));
+            last = e;
+        }
+        k = (e + 3) & ~size_t(3);
+    }
+    hybrid_literals(idx, last, n, w, out);
 }
 
 // data = [1 byte bit width][RLE/bit-packed hybrid indices]; dict = PLAIN values.
@@ -260,6 +233,17 @@ void dict_finish(size_t n, bool sorted, bool is_float, DictScratch<U>& s, Bytes&
     if (ndv) std::memcpy(dict.data(), s.values.data(), ndv * sizeof(U));
 }
 
+// Write count copies of v in 16-byte stores.
+template <class U>
+PAGEENCODE_INLINE void fill_run(U* out, size_t count, U v) {
+    typedef U V __attribute__((vector_size(16)));
+    constexpr size_t L = 16 / sizeof(U);
+    const V x = V{} + v;
+    size_t k = 0;
+    for (; k + L <= count; k += L) std::memcpy(out + k, &x, 16);
+    for (; k < count; ++k) out[k] = v;
+}
+
 // dict, dict_size: the dictionary page's PLAIN values, a byte stream (any alignment: values are loaded with
 // memcpy). Every index is checked against the dictionary's size; runs may not extend past n, except the last
 // bit-packed group's padding (at most 7 values).
@@ -322,7 +306,7 @@ void dict_decode(const uint8_t* p, size_t size, const uint8_t* dict, size_t dict
             std::memcpy(&value, p, bytes);
             p += bytes;
             if (value >= ndv) fail("dictionary index out of range");
-            std::fill(out + i, out + i + count, dv(value));
+            fill_run(out + i, size_t(count), dv(value));
             i += size_t(count);
         }
     }

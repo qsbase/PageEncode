@@ -19,10 +19,29 @@ inline size_t max_bytes(size_t n) { return (n + 7) / 8 + 16; }
 inline size_t bitmap_capacity(size_t n) { return (n + 7) / 8 + 16; }
 // the zero bits of rows [0, n) (bits past row n are ignored)
 inline size_t count_nulls(const uint8_t* bm, size_t n) {
+#if defined(__aarch64__) || defined(__POPCNT__)
+    // a popcount instruction: the byte loop vectorizes with it (NEON cnt on arm64)
     size_t ones = 0, full = n / 8;
     for (size_t b = 0; b < full; ++b) ones += size_t(__builtin_popcount(bm[b]));
     if (n & 7) ones += size_t(__builtin_popcount(bm[full] & ((1u << (n & 7)) - 1)));
     return n - ones;
+#else
+    constexpr uint64_t m1 = 0x5555555555555555ull, m2 = 0x3333333333333333ull, m4 = 0x0f0f0f0f0f0f0f0full, m8 = 0x00ff00ff00ff00ffull;
+    auto bytes = [](uint64_t w) { w -= (w >> 1) & m1; w = (w & m2) + ((w >> 2) & m2); return (w + (w >> 4)) & m4; };   // a count per byte
+    auto fold = [](uint64_t a) { a = (a & m8) + ((a >> 8) & m8); return size_t((a * 0x0001000100010001ull) >> 48); };  // their sum
+    size_t ones = 0, i = 0;   // i: rows counted, a multiple of 64
+    for (; i + 1024 <= n; i += 1024) {
+        uint64_t acc = 0;
+        for (size_t k = 0; k < 16; ++k) { uint64_t w; std::memcpy(&w, bm + i / 8 + 8 * k, 8); acc += bytes(w); }
+        ones += fold(acc);
+    }
+    for (; i + 64 <= n; i += 64) { uint64_t w; std::memcpy(&w, bm + i / 8, 8); ones += fold(bytes(w)); }
+    if (i < n) {   // the last 1-63 rows: only the bytes that hold them are read
+        uint64_t w = 0; std::memcpy(&w, bm + i / 8, (n - i + 7) / 8);
+        ones += fold(bytes(w & (~uint64_t(0) >> (64 - (n - i)))));
+    }
+    return n - ones;
+#endif
 }
 
 // rows [j, j + 8g) of the bitmap as g bytes, rows from n on as 0

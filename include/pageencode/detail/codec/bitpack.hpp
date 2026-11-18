@@ -14,7 +14,7 @@ template <class U>
 using PackFn = uint8_t* (*)(const U*, uint8_t*);
 
 // Unpack 32 values of W bits (LSB first, as Parquet stores them) from exactly
-// 4 * W bytes. Fully unrolled, every word index and shift is a constant; loads
+// 4 * W bytes. Straight-line code (unrolled<32>), every word index and shift is a constant; loads
 // stay within the 4 * W bytes.
 template <class U, int W>
 PAGEENCODE_INLINE const uint8_t* unpack32_w(const uint8_t* in, U* out) {
@@ -26,8 +26,7 @@ PAGEENCODE_INLINE const uint8_t* unpack32_w(const uint8_t* in, U* out) {
         return in + 32 * sizeof(U);
     } else {
         constexpr U mask = U((U(1) << W) - 1);
-#pragma GCC unroll 32
-        for (int i = 0; i < 32; ++i) {
+        unrolled<32>([&](size_t i) __attribute__((always_inline)) {
             const unsigned off = unsigned(i) * W, k = off / 32, s = off % 32;
             uint64_t acc;
             if (32 - s < unsigned(W)) {
@@ -47,7 +46,7 @@ PAGEENCODE_INLINE const uint8_t* unpack32_w(const uint8_t* in, U* out) {
                 }
             }
             out[i] = U(acc) & mask;
-        }
+        });
         return in + 4 * W;
     }
 }
@@ -64,8 +63,7 @@ uint8_t* pack32_w(const U* in, uint8_t* out) {
     } else {
         uint64_t acc = 0;
         unsigned bits = 0;
-#pragma GCC unroll 32
-        for (int i = 0; i < 32; ++i) {
+        unrolled<32>([&](size_t i) __attribute__((always_inline)) {
             const uint64_t v = uint64_t(in[i]);
             acc |= v << bits;
             const unsigned total = bits + unsigned(W);
@@ -77,7 +75,7 @@ uint8_t* pack32_w(const U* in, uint8_t* out) {
             } else {
                 bits = total;
             }
-        }
+        });
         if (bits) {  // 32 * W bits leave 0 or 32 bits here
             std::memcpy(out, &acc, bits / 8);
             out += bits / 8;
