@@ -37,7 +37,11 @@ inline size_t count_nulls(const uint8_t* bm, size_t n) {
     }
     for (; i + 64 <= n; i += 64) { uint64_t w; std::memcpy(&w, bm + i / 8, 8); ones += fold(bytes(w)); }
     if (i < n) {   // the last 1-63 rows: only the bytes that hold them are read
+#if PAGEENCODE_BIG_ENDIAN
+        const uint64_t w = load_le_low(bm + i / 8, (n - i + 7) / 8);
+#else
         uint64_t w = 0; std::memcpy(&w, bm + i / 8, (n - i + 7) / 8);
+#endif
         ones += fold(bytes(w & (~uint64_t(0) >> (64 - (n - i)))));
     }
     return n - ones;
@@ -52,7 +56,11 @@ inline uint8_t* put_rows(uint8_t* p, const uint8_t* bm, size_t n, size_t j, size
     } else {
         size_t k = 0;
         for (; k + 8 <= g && b + 9 <= nb; k += 8, b += 8) {   // 8 bytes from 9 (little-endian)
+#if PAGEENCODE_BIG_ENDIAN
+            uint64_t w = load_le<uint64_t>(bm + b); w = w >> s | uint64_t(bm[b + 8]) << (64 - s); store_le(p + k, w);
+#else
             uint64_t w; std::memcpy(&w, bm + b, 8); w = w >> s | uint64_t(bm[b + 8]) << (64 - s); std::memcpy(p + k, &w, 8);
+#endif
         }
         for (; k < g; ++k, ++b) {
             unsigned lo = b < nb ? bm[b] : 0, hi = b + 1 < nb ? bm[b + 1] : 0;
@@ -119,8 +127,13 @@ inline size_t candidates(const uint8_t* bm, size_t n, std::vector<int32_t>& cs, 
     if (n == 0) return slots;
     size_t nb = (n + 7) / 8, nw = (n + 63) / 64;
     auto word = [&](size_t k) -> uint64_t {
+#if PAGEENCODE_BIG_ENDIAN
+        if (8 * k + 8 <= nb) return load_le<uint64_t>(bm + 8 * k);
+        return 8 * k < nb ? load_le_low(bm + 8 * k, nb - 8 * k) : uint64_t(0);
+#else
         if (8 * k + 8 <= nb) { uint64_t w; std::memcpy(&w, bm + 8 * k, 8); return w; }
         uint64_t w = 0; if (8 * k < nb) std::memcpy(&w, bm + 8 * k, nb - 8 * k); return w;
+#endif
     };
     int64_t last = -1;   // the previous change: a run starts at last + 1
     auto emit = [&](int64_t c) {
@@ -148,7 +161,11 @@ inline size_t candidates(const uint8_t* bm, size_t n, std::vector<int32_t>& cs, 
     size_t full = n / 64, k = 0;
     uint64_t w = word(0);
     for (; k + 1 < full; ++k) {   // whole words with a whole next word
+#if PAGEENCODE_BIG_ENDIAN
+        const uint64_t nx = load_le<uint64_t>(bm + 8 * (k + 1));
+#else
         uint64_t nx; std::memcpy(&nx, bm + 8 * (k + 1), 8);
+#endif
         process(w ^ (w >> 1 | nx << 63), 64 * k); w = nx;
     }
     for (; k < nw; ++k) {   // the last one or two words: changes only before row n-1
@@ -165,8 +182,13 @@ template<class Emit> inline void visit_candidates(const uint8_t* bm, size_t n, E
     if (n == 0) return;
     size_t nb = (n + 7) / 8, nw = (n + 63) / 64;
     auto word = [&](size_t k) -> uint64_t {
+#if PAGEENCODE_BIG_ENDIAN
+        if (8 * k + 8 <= nb) return load_le<uint64_t>(bm + 8 * k);
+        return 8 * k < nb ? load_le_low(bm + 8 * k, nb - 8 * k) : uint64_t(0);
+#else
         if (8 * k + 8 <= nb) { uint64_t w; std::memcpy(&w, bm + 8 * k, 8); return w; }
         uint64_t w = 0; if (8 * k < nb) std::memcpy(&w, bm + 8 * k, nb - 8 * k); return w;
+#endif
     };
     int64_t last = -1;   // the previous change: a run starts at last + 1
     auto emit = [&](int64_t c) {
@@ -194,7 +216,11 @@ template<class Emit> inline void visit_candidates(const uint8_t* bm, size_t n, E
     size_t full = n / 64, k = 0;
     uint64_t w = word(0);
     for (; k + 1 < full; ++k) {   // whole words with a whole next word
+#if PAGEENCODE_BIG_ENDIAN
+        const uint64_t nx = load_le<uint64_t>(bm + 8 * (k + 1));
+#else
         uint64_t nx; std::memcpy(&nx, bm + 8 * (k + 1), 8);
+#endif
         process(w ^ (w >> 1 | nx << 63), 64 * k); w = nx;
     }
     for (; k < nw; ++k) {   // the last one or two words: changes only before row n-1
@@ -219,7 +245,11 @@ inline bool has_run16(const uint8_t* bm, size_t n) {
     for (size_t base = 0; base < n - 1; base += 64) {
         uint64_t w = 0;
         const size_t bytes = std::min(size_t(8), (n - base + 7) / 8);
+#if PAGEENCODE_BIG_ENDIAN
+        w = load_le_low(bm + base / 8, bytes);
+#else
         std::memcpy(&w, bm + base / 8, bytes);
+#endif
         uint64_t d = w ^ (w >> 1);
         if (base + 64 < n) d ^= uint64_t(bm[base / 8 + 8] & 1) << 63;
         const size_t valid = std::min(size_t(64), n - 1 - base);
@@ -335,8 +365,13 @@ inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) 
             if (s == 0) std::memcpy(bm + b, src, g);
             else {   // shifted: OR whole words in (the rows from i on are 0 until now)
                 for (size_t k = 0; k < g; k += 8) {
+#if PAGEENCODE_BIG_ENDIAN
+                    const uint64_t w = load_le_low(src + k, std::min<size_t>(8, g - k));
+                    uint64_t x = load_le<uint64_t>(bm + b + k); x |= w << s; store_le(bm + b + k, x);
+#else
                     uint64_t w = 0; std::memcpy(&w, src + k, std::min<size_t>(8, g - k));
                     uint64_t x; std::memcpy(&x, bm + b + k, 8); x |= w << s; std::memcpy(bm + b + k, &x, 8);
+#endif
                     bm[b + k + 8] |= uint8_t(w >> (64 - s));
                 }
             }

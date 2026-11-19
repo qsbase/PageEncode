@@ -187,6 +187,12 @@ PAGEENCODE_AVX2 inline void bss_decode_avx2(const uint8_t* in, size_t n, size_t 
 
 inline void bss_encode(const uint8_t* src, size_t n, size_t w, Bytes& out) {
     out.resize(n * w);
+#if PAGEENCODE_BIG_ENDIAN
+    // stream k is byte k of each value's little-endian form: its native byte w - 1 - k
+    for (size_t k = 0; k < w; ++k)
+        for (size_t i = 0; i < n; ++i) out[k * n + i] = src[i * w + w - 1 - k];
+    return;
+#endif
 #if PAGEENCODE_X86_DISPATCH
     if (use_avx2()) return bss_encode_avx2(src, n, w, out.data());
 #endif
@@ -195,6 +201,12 @@ inline void bss_encode(const uint8_t* src, size_t n, size_t w, Bytes& out) {
 // size: the encoded bytes, exactly n * w.
 inline void bss_decode(const uint8_t* in, size_t size, size_t n, size_t w, uint8_t* out) {
     if (w == 0 || size % w || size / w != n) fail("BSS size does not match the page");
+#if PAGEENCODE_BIG_ENDIAN
+    // stream k is byte k of each value's little-endian form: its native byte w - 1 - k
+    for (size_t k = 0; k < w; ++k)
+        for (size_t i = 0; i < n; ++i) out[i * w + w - 1 - k] = in[k * n + i];
+    return;
+#endif
 #if PAGEENCODE_X86_DISPATCH
     if (use_avx2()) return bss_decode_avx2(in, n, w, out);
 #endif

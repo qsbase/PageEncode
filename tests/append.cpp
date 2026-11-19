@@ -14,10 +14,13 @@ static int failures = 0;
 
 static bool is_dict(Encoding e) { return e == Encoding::Dictionary || e == Encoding::DictionarySorted; }
 
-// The library's sort key: integers by signed value, doubles in IEEE total order.
+// The library's sort key: integers by signed value, doubles in IEEE total order. p: a dictionary entry as the page
+// stores it, little-endian (read byte by byte, so on any target).
 static uint64_t key_of(const uint8_t* p, PhysicalType t) {
-  if (t == PhysicalType::Int32) { uint32_t u; std::memcpy(&u, p, 4); return u ^ 0x80000000u; }
-  uint64_t u; std::memcpy(&u, p, 8);
+  const size_t w = t == PhysicalType::Int32 ? 4 : 8;
+  uint64_t u = 0;
+  for (size_t b = 0; b < w; ++b) u |= uint64_t(p[b]) << (8 * b);
+  if (t == PhysicalType::Int32) return uint32_t(u) ^ 0x80000000u;
   if (t == PhysicalType::Int64) return u ^ (uint64_t(1) << 63);
   return (u >> 63) ? ~u : u | (uint64_t(1) << 63);
 }
@@ -88,7 +91,11 @@ int main(int argc, char** argv) {
           // chunks of related pages (one distribution) and of mixed ones
           const int dist = c % 2 ? int(rng() % gen::NDIST) : c / 2 % gen::NDIST;
           const size_t n = sizes[rng() % (sizeof sizes / sizeof *sizes)];
-          test_pages.push_back(gen::page(t, dist, n, int(rng() % 5), rng() % 3 == 0, rng()));
+          // one draw per statement: the order of a call's arguments is unspecified, and differs between targets
+          const uint64_t seed = rng();
+          const bool misaligned = rng() % 3 == 0;
+          const int nulls = int(rng() % 5);
+          test_pages.push_back(gen::page(t, dist, n, nulls, misaligned, seed));
           const gen::TestPage& p = test_pages.back();
           char what[200];
           std::snprintf(what, sizeof what, "type %d picker %d chunk %d page %d (%s, n=%zu)", int(t), picker, c, k, gen::dist_name(dist), n);

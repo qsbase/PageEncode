@@ -75,7 +75,8 @@ int main(int argc, char** argv) {
     // a model that loads is run: a small page and a 5000-value page of its type, decoded back
     auto run = [&](const Model& m) {
       for (size_t n : {size_t(40), size_t(5000)}) {
-        const gen::TestPage p = gen::page(m.type(), int(rng() % gen::NDIST), n, 1, false, rng());
+        const uint64_t seed = rng();   // one draw per statement: the order of a call's arguments is unspecified
+        const gen::TestPage p = gen::page(m.type(), int(rng() % gen::NDIST), n, 1, false, seed);
         const EncodedPage e = enc.encode(p.page(), m);
         std::vector<uint8_t> out((p.n_rows - p.n_nulls) * value_width(p.type)), validity(Decoder::validity_bytes(p.n_rows));
         Decoder().decode(e, out.data(), validity.data());

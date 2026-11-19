@@ -316,8 +316,13 @@ PAGEENCODE_INLINE void alp_encode_vector(const double* v, size_t count, int e, i
     const size_t at = out.size();
     out.resize(at + s.exc_pos.size() * 10);
     if (!s.exc_pos.empty()) {
+#if PAGEENCODE_BIG_ENDIAN
+        copy_to_le(out.data() + at, s.exc_pos.data(), s.exc_pos.size());
+        copy_to_le(out.data() + at + s.exc_pos.size() * 2, s.exc_val.data(), s.exc_val.size());
+#else
         std::memcpy(out.data() + at, s.exc_pos.data(), s.exc_pos.size() * 2);
         std::memcpy(out.data() + at + s.exc_pos.size() * 2, s.exc_val.data(), s.exc_val.size() * 8);
+#endif
     }
 }
 
@@ -350,7 +355,11 @@ PAGEENCODE_INLINE void alp_encode_body(const double* v, size_t n, AlpScratch& s,
             }
         }
         const uint32_t offset = uint32_t(out.size() - offsets_at);
+#if PAGEENCODE_BIG_ENDIAN
+        store_le(out.data() + offsets_at + k * 4, offset);
+#else
         std::memcpy(out.data() + offsets_at + k * 4, &offset, 4);
+#endif
         alp_encode_vector<A>(v + first, count, e, f, s, out);
     }
 }

@@ -81,7 +81,9 @@ inline std::vector<uint8_t> values(PhysicalType t, int d, size_t n, std::mt19937
       }
       bits = uint64_t(v);
     }
-    std::memcpy(out.data() + i * w, &bits, w);   // little-endian: an int32 keeps the low 4 bytes
+    // native values, as Page::values holds them: an int32 keeps the low 4 bytes of bits
+    if (w == 4) { const uint32_t x = uint32_t(bits); std::memcpy(out.data() + i * w, &x, 4); }
+    else std::memcpy(out.data() + i * w, &bits, 8);
   }
   return out;
 }

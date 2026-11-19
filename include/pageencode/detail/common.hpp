@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <new>
 #include <numeric>
 #include <string>
@@ -110,17 +111,107 @@ inline uint64_t get_var(const uint8_t*& p, const uint8_t* end) {   // at most 64
 inline uint64_t zig(int64_t v) { return (uint64_t(v) << 1) ^ uint64_t(v >> 63); }
 inline int64_t unzig(uint64_t v) { return int64_t(v >> 1) ^ -int64_t(v & 1); }
 
+// ------------------------------------------------------------ byte order
+// A page's values are native in memory (Page::values, Decoder::decode's output); every section PageEncode writes or
+// reads, and a model file, is little-endian (the wire, as Parquet stores it). Wire reads and writes go through these;
+// on a little-endian target each is the plain copy it stands for.
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define PAGEENCODE_BIG_ENDIAN 1
+#else
+#define PAGEENCODE_BIG_ENDIAN 0
+#endif
+template <class T>
+PAGEENCODE_INLINE T byte_swapped(T v) {
+    // numbers only: a struct reversed whole would be wrong without a warning (read structs field by field)
+    static_assert(std::is_arithmetic<T>::value, "byte_swapped: an arithmetic type");
+    if constexpr (sizeof(T) == 1) {
+        return v;
+    } else if constexpr (sizeof(T) == 2) {
+        uint16_t u; std::memcpy(&u, &v, 2); u = __builtin_bswap16(u); std::memcpy(&v, &u, 2); return v;
+    } else if constexpr (sizeof(T) == 4) {
+        uint32_t u; std::memcpy(&u, &v, 4); u = __builtin_bswap32(u); std::memcpy(&v, &u, 4); return v;
+    } else {
+        static_assert(sizeof(T) == 8, "byte_swapped: 1, 2, 4 or 8 bytes");
+        uint64_t u; std::memcpy(&u, &v, 8); u = __builtin_bswap64(u); std::memcpy(&v, &u, 8); return v;
+    }
+}
+// One value from or to little-endian bytes.
+template <class T>
+PAGEENCODE_INLINE T load_le(const void* p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+#if PAGEENCODE_BIG_ENDIAN
+    v = byte_swapped(v);
+#endif
+    return v;
+}
+template <class T>
+PAGEENCODE_INLINE void store_le(void* p, T v) {
+#if PAGEENCODE_BIG_ENDIAN
+    v = byte_swapped(v);
+#endif
+    std::memcpy(p, &v, sizeof(T));
+}
+// The k (<= 8) bytes at p as the low bytes of a word, and the low k bytes of a word to p, little-endian.
+PAGEENCODE_INLINE uint64_t load_le_low(const void* p, size_t k) {
+    uint64_t v = 0;
+#if PAGEENCODE_BIG_ENDIAN
+    for (size_t i = 0; i < k; ++i) v |= uint64_t(static_cast<const uint8_t*>(p)[i]) << (8 * i);
+#else
+    std::memcpy(&v, p, k);
+#endif
+    return v;
+}
+PAGEENCODE_INLINE void store_le_low(void* p, uint64_t v, size_t k) {
+#if PAGEENCODE_BIG_ENDIAN
+    for (size_t i = 0; i < k; ++i) static_cast<uint8_t*>(p)[i] = uint8_t(v >> (8 * i));
+#else
+    std::memcpy(p, &v, k);
+#endif
+}
+// n native values to little-endian bytes and back.
+template <class T>
+PAGEENCODE_INLINE void copy_to_le(void* dst, const T* src, size_t n) {
+#if PAGEENCODE_BIG_ENDIAN
+    for (size_t i = 0; i < n; ++i) store_le(static_cast<uint8_t*>(dst) + i * sizeof(T), src[i]);
+#else
+    if (n) std::memcpy(dst, src, n * sizeof(T));
+#endif
+}
+template <class T>
+PAGEENCODE_INLINE void copy_from_le(T* dst, const void* src, size_t n) {
+#if PAGEENCODE_BIG_ENDIAN
+    for (size_t i = 0; i < n; ++i) dst[i] = load_le<T>(static_cast<const uint8_t*>(src) + i * sizeof(T));
+#else
+    if (n) std::memcpy(dst, src, n * sizeof(T));
+#endif
+}
+
+// n native values of w bytes, any alignment, to their little-endian bytes (and back: the same reversal).
+inline void reverse_each_value(uint8_t* dst, const uint8_t* src, size_t n, size_t w) {
+    for (size_t i = 0; i < n; ++i)
+        for (size_t b = 0; b < w; ++b) dst[i * w + b] = src[i * w + w - 1 - b];
+}
+
 template <class T>
 inline void put_le(Bytes& o, T v) {
     const size_t at = o.size();
     o.resize(at + sizeof(T));
+#if PAGEENCODE_BIG_ENDIAN
+    store_le(o.data() + at, v);
+#else
     std::memcpy(o.data() + at, &v, sizeof(T));
+#endif
 }
 template <class T>
 inline T get_le(const uint8_t* p) {
+#if PAGEENCODE_BIG_ENDIAN
+    return load_le<T>(p);
+#else
     T v;
     std::memcpy(&v, p, sizeof(T));
     return v;
+#endif
 }
 
 // Little-endian fields from untrusted bytes: every read is checked against the end.
@@ -140,7 +231,11 @@ struct Reader {
     template <class T>
     void get_array(T* out, size_t n) {
         if (n > left() / sizeof(T)) fail(std::string("truncated ") + what);
+#if PAGEENCODE_BIG_ENDIAN
+        if (n) copy_from_le(out, take(n * sizeof(T)), n);   // numbers only (byte_swapped checks): structs field by field
+#else
         if (n) std::memcpy(out, take(n * sizeof(T)), n * sizeof(T));
+#endif
     }
 };
 

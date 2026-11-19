@@ -42,6 +42,8 @@ struct Page {
   bool nullable = true;                // false: a required column, no definition levels (validity must be nullptr)
   LogicalType logical = LogicalType::None;   // optional model input
   bool utc = false;                          // optional model input: a timestamp adjusted to UTC
+  bool write_levels = true;   // false: no definition levels (for a writer that writes its own, e.g. list children);
+                              // validity is not read (may be nullptr), n_nulls only informs the model
 };
 
 // What the encoder writes and the decoder reads: the page's sections, uncompressed.
@@ -50,7 +52,7 @@ struct EncodedPage {
   Encoding encoding = Encoding::Plain;
   ByteView values;       // the value section
   ByteView dictionary;   // Dictionary, DictionarySorted: the dictionary, PLAIN; otherwise empty
-  ByteView levels;       // the definition levels; empty for a required column
+  ByteView levels;       // the definition levels; empty for a required column or without write_levels
   size_t n_rows = 0;
   size_t n_nulls = 0;
 };

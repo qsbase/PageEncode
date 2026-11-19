@@ -230,7 +230,11 @@ void dict_finish(size_t n, bool sorted, bool is_float, DictScratch<U>& s, Bytes&
     data.push_back(uint8_t(w));
     hybrid_encode(s.idx.data(), n, w, data);
     dict.resize(ndv * sizeof(U));
+#if PAGEENCODE_BIG_ENDIAN
+    copy_to_le(dict.data(), s.values.data(), ndv);
+#else
     if (ndv) std::memcpy(dict.data(), s.values.data(), ndv * sizeof(U));
+#endif
 }
 
 // Write count copies of v in 16-byte stores.
@@ -257,7 +261,11 @@ void dict_decode(const uint8_t* p, size_t size, const uint8_t* dict, size_t dict
     if (w > 32) fail("bad dictionary index width");
     // indices of w bits are all below ndv when 2^w <= ndv; otherwise each is checked
     const bool check = w == 32 || (uint64_t(1) << w) > ndv;
+#if PAGEENCODE_BIG_ENDIAN
+    auto dv = [dict](size_t j) { return load_le<U>(dict + j * sizeof(U)); };
+#else
     auto dv = [dict](size_t j) { U x; std::memcpy(&x, dict + j * sizeof(U), sizeof(U)); return x; };
+#endif
     const auto& unpack = unpack_table<uint32_t>();
     uint32_t buf[32];
     size_t i = 0;
@@ -302,8 +310,12 @@ void dict_decode(const uint8_t* p, size_t size, const uint8_t* dict, size_t dict
             const size_t bytes = (size_t(w) + 7) / 8;
             if (count == 0 || count > n - i) fail("bad dictionary RLE run");
             if (size_t(end - p) < bytes) fail("truncated dictionary RLE run");
+#if PAGEENCODE_BIG_ENDIAN
+            const uint32_t value = uint32_t(load_le_low(p, bytes));
+#else
             uint32_t value = 0;
             std::memcpy(&value, p, bytes);
+#endif
             p += bytes;
             if (value >= ndv) fail("dictionary index out of range");
             fill_run(out + i, size_t(count), dv(value));

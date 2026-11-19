@@ -22,13 +22,24 @@ PAGEENCODE_INLINE const uint8_t* unpack32_w(const uint8_t* in, U* out) {
         std::fill(out, out + 32, U(0));
         return in;
     } else if constexpr (W == int(sizeof(U) * 8)) {
+#if PAGEENCODE_BIG_ENDIAN
+        copy_from_le(out, in, 32);
+#else
         std::memcpy(out, in, 32 * sizeof(U));
+#endif
         return in + 32 * sizeof(U);
     } else {
         constexpr U mask = U((U(1) << W) - 1);
         unrolled<32>([&](size_t i) __attribute__((always_inline)) {
             const unsigned off = unsigned(i) * W, k = off / 32, s = off % 32;
             uint64_t acc;
+#if PAGEENCODE_BIG_ENDIAN
+            if (32 - s < unsigned(W)) acc = load_le<uint64_t>(in + 4 * k) >> s;
+            else acc = uint64_t(load_le<uint32_t>(in + 4 * k)) >> s;
+            if constexpr (sizeof(U) == 8) {
+                if (64 - s < unsigned(W)) acc |= uint64_t(load_le<uint32_t>(in + 4 * (k + 2))) << (64 - s);
+            }
+#else
             if (32 - s < unsigned(W)) {
                 uint64_t x;
                 std::memcpy(&x, in + 4 * k, 8);
@@ -45,6 +56,7 @@ PAGEENCODE_INLINE const uint8_t* unpack32_w(const uint8_t* in, U* out) {
                     acc |= uint64_t(x) << (64 - s);
                 }
             }
+#endif
             out[i] = U(acc) & mask;
         });
         return in + 4 * W;
@@ -58,7 +70,11 @@ uint8_t* pack32_w(const U* in, uint8_t* out) {
     if constexpr (W == 0) {
         return out;
     } else if constexpr (W == int(sizeof(U) * 8)) {
+#if PAGEENCODE_BIG_ENDIAN
+        copy_to_le(out, in, 32);
+#else
         std::memcpy(out, in, 32 * sizeof(U));
+#endif
         return out + 32 * sizeof(U);
     } else {
         uint64_t acc = 0;
@@ -68,7 +84,11 @@ uint8_t* pack32_w(const U* in, uint8_t* out) {
             acc |= v << bits;
             const unsigned total = bits + unsigned(W);
             if (total >= 64) {
+#if PAGEENCODE_BIG_ENDIAN
+                store_le(out, acc);
+#else
                 std::memcpy(out, &acc, 8);
+#endif
                 out += 8;
                 acc = bits ? (v >> (64 - bits)) : 0;
                 bits = total - 64;
@@ -77,7 +97,11 @@ uint8_t* pack32_w(const U* in, uint8_t* out) {
             }
         });
         if (bits) {  // 32 * W bits leave 0 or 32 bits here
+#if PAGEENCODE_BIG_ENDIAN
+            store_le_low(out, acc, bits / 8);
+#else
             std::memcpy(out, &acc, bits / 8);
+#endif
             out += bits / 8;
         }
         return out;

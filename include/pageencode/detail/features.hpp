@@ -157,6 +157,9 @@ struct Scratch {
   std::vector<uint8_t> tr;
   CCtxPtr cctx = make_cctx(); std::vector<uint8_t> zbuf;
   Bytes enc, enc2; std::vector<uint32_t> idx; std::vector<U> dvals; Table<U> pt;   // probe encodings
+#if PAGEENCODE_BIG_ENDIAN
+  std::vector<uint8_t> le, le_dvals;   // the sample's and the probe dictionary's bytes, little-endian as stored
+#endif
 };
 
 // Drive one streaming call to completion; an error or a full output buffer (neither expected: valid levels, an output
@@ -240,7 +243,14 @@ PAGEENCODE_INLINE void dict_probe(Scratch<U>& s, const U* x, size_t n, int level
   size_t raw = n * sizeof(U), s1, s2; double half = raw / 2.0;
   zstream(s, s.enc.data(), s.enc.size(), level, &s1, &s2);
   double zd = 0;
+#if PAGEENCODE_BIG_ENDIAN
+  if (ndv) {
+    s.le_dvals.resize(ndv * sizeof(U)); copy_to_le(s.le_dvals.data(), s.dvals.data(), ndv);
+    s.zbuf.resize(ZSTD_compressBound(ndv * sizeof(U))); zd = (double)zcheck(ZSTD_compressCCtx(s.cctx.get(), s.zbuf.data(), s.zbuf.size(), s.le_dvals.data(), ndv * sizeof(U), level));
+  }
+#else
   if (ndv) { s.zbuf.resize(ZSTD_compressBound(ndv * sizeof(U))); zd = (double)zcheck(ZSTD_compressCCtx(s.cctx.get(), s.zbuf.data(), s.zbuf.size(), s.dvals.data(), ndv * sizeof(U), level)); }
+#endif
   o[0] = (float)std::log2(((double)s2 + zd) / raw);
   o[1] = (float)std::log2((double)s1 / half);
   o[2] = (float)std::log2(std::max<double>((double)(s2 - s1), 0.5) / (raw - half));
@@ -445,7 +455,13 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
   // shape state
   size_t nonfin = 0, negz = 0, integ = 0, f32 = 0, mz = 0, nzm = 0, f8 = 0, f16 = 0, fi32 = 0, ng = 0, dnz = 0;
   double mtz = 0, dtz = 0; uint64_t expbits[32] = {0};
+#if PAGEENCODE_BIG_ENDIAN
+  // the byte histograms and the PLAIN and BSS probes read the sample as stored: little-endian
+  if (BH || PAGEENCODE_ON(PRB_PLAIN) || PAGEENCODE_ON(PRB_BSS)) { s.le.resize(n * W); copy_to_le(s.le.data(), x, n); }
+  const uint8_t* bytes = s.le.data();
+#else
   const uint8_t* bytes = (const uint8_t*)x;
+#endif
 
   // the delta stream y[j] = x[j + 1] - x[j] (wrapping, as U), for every family that reads it
   const bool NEEDD = DT || PAGEENCODE_ON(LAGD);   // the others compute deltas on the fly (an extra pass over an array costs more)
@@ -607,7 +623,11 @@ PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int
     if (PAGEENCODE_ON(IWID)) { put(IWID, 0, f8 / nn); put(IWID, 1, f16 / nn); put(IWID, 2, fi32 / nn); put(IWID, 3, ng / nn); }
     if (PAGEENCODE_ON(IDEC)) put(IDEC, 0, dnz ? dtz / dnz : NA);
   }
+#if PAGEENCODE_BIG_ENDIAN
+  if (PAGEENCODE_ON(PRB_PLAIN)) probe(s, bytes, n * W, n * W, level, out + slot_offset(PRB_PLAIN));
+#else
   if (PAGEENCODE_ON(PRB_PLAIN)) probe(s, (const uint8_t*)x, n * W, n * W, level, out + slot_offset(PRB_PLAIN));
+#endif
   if (PAGEENCODE_ON(PRB_BSS)) {
     s.tr.resize(n * W);
     bss_split<W>(bytes, n, s.tr.data());

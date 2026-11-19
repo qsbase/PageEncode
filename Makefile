@@ -9,7 +9,7 @@ B := build
 ZSTD_OBJ := $(B)/zstd.o
 HEADERS := $(wildcard include/pageencode/*.hpp include/pageencode/detail/*.hpp include/pageencode/detail/codec/*.hpp)
 
-.PHONY: check-headers odr test sanitize fuzz-build fuzz-seeds fuzz fuzz-gcc clean
+.PHONY: check-headers odr test test-s390x parity parity-s390x parity-check sanitize fuzz-build fuzz-seeds fuzz fuzz-gcc clean
 # every header compiles on its own
 check-headers: $(HEADERS:include/%.hpp=$(B)/hdr/%.ok) odr
 $(B)/hdr/%.ok: include/%.hpp
@@ -30,12 +30,33 @@ TESTS := $(B)/roundtrip $(B)/corrupt $(B)/golden $(B)/append $(B)/hybrid
 $(B)/%: tests/%.cpp tests/gen.hpp tests/golden.hpp $(HEADERS) $(ZSTD_OBJ)
 	@mkdir -p $(B)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CFLAGS) -Iinclude $< $(ZSTD_OBJ) -pthread -o $@
+# RUN: a prefix for running the test binaries (an emulator for a cross build; see test-s390x)
+RUN ?=
 test: $(TESTS)
-	$(B)/golden tests/golden.tsv
-	$(B)/roundtrip $(MODELS)
-	$(B)/corrupt $(MODELS)
-	$(B)/append $(MODELS)
-	$(B)/hybrid
+	$(RUN) $(B)/golden tests/golden.tsv
+	$(RUN) $(B)/roundtrip $(MODELS)
+	$(RUN) $(B)/corrupt $(MODELS)
+	$(RUN) $(B)/append $(MODELS)
+	$(RUN) $(B)/hybrid
+# The same on big-endian s390x: cross-compiled, run under qemu-user (apt: g++-s390x-linux-gnu qemu-user). No
+# floating-point contraction, so doubles round as on x86-64.
+S390X_CROSS ?= s390x-linux-gnu-
+S390X_OPT ?= -O2 -ffp-contract=off
+S390X_RUN ?= qemu-s390x -L /usr/s390x-linux-gnu
+S390X = B=$(B)/s390x CC=$(S390X_CROSS)gcc CXX=$(S390X_CROSS)g++ OPT="$(S390X_OPT)" RUN="$(S390X_RUN)"
+test-s390x:
+	$(MAKE) test $(S390X) MODELS="$(MODELS)"
+# Features, model inputs and picks as numbers (see tests/parity.cpp), for diffing two targets: make parity MODELS="...",
+# make parity-s390x. parity-check fails unless x86 and s390x print the same. PARITY_ARGS=--pick adds the picks.
+parity: $(B)/parity
+	$(RUN) $(B)/parity $(PARITY_ARGS) $(MODELS)
+parity-s390x:
+	$(MAKE) parity $(S390X) MODELS="$(MODELS)" PARITY_ARGS="$(PARITY_ARGS)"
+parity-check: $(B)/parity
+	$(MAKE) $(B)/s390x/parity $(S390X)
+	$(RUN) $(B)/parity $(PARITY_ARGS) $(MODELS) > $(B)/parity.txt
+	$(S390X_RUN) $(B)/s390x/parity $(PARITY_ARGS) $(MODELS) > $(B)/parity.s390x.txt
+	cmp $(B)/parity.txt $(B)/parity.s390x.txt
 # the same under AddressSanitizer and UndefinedBehaviorSanitizer (zstd included), memory capped (ASan's own cap:
 # ulimit -v cannot hold its shadow memory)
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer

@@ -35,8 +35,17 @@ class ChunkDictionary {
   size_t size() const { return type_ == PhysicalType::Int32 ? v32_.size() : v64_.size(); }
   // The dictionary page's values, PLAIN, in id order. Valid until the dictionary next changes.
   ByteView values() const {
+#if PAGEENCODE_BIG_ENDIAN
+    // the entries as the dictionary page stores them: little-endian
+    const size_t w = type_ == PhysicalType::Int32 ? 4 : 8, n = size();
+    le_.resize(n * w);
+    detail::reverse_each_value(le_.data(), type_ == PhysicalType::Int32 ? reinterpret_cast<const uint8_t*>(v32_.data())
+                                                                       : reinterpret_cast<const uint8_t*>(v64_.data()), n, w);
+    return {le_.data(), le_.size()};
+#else
     if (type_ == PhysicalType::Int32) return {reinterpret_cast<const uint8_t*>(v32_.data()), v32_.size() * 4};
     return {reinterpret_cast<const uint8_t*>(v64_.data()), v64_.size() * 8};
+#endif
   }
   // Every entry ascends (integers by signed value, doubles in IEEE total order): the dictionary page may set
   // is_sorted. Always true for a single DictionarySorted page.
@@ -59,6 +68,9 @@ class ChunkDictionary {
   std::vector<uint64_t> v64_;
   bool sorted_ = true;
   uint64_t last_key_ = 0;
+#if PAGEENCODE_BIG_ENDIAN
+  mutable std::vector<uint8_t> le_;   // values() in little-endian
+#endif
 
   // One appended entry's place in the order.
   template <class U>
@@ -119,6 +131,15 @@ class Encoder {
   // chunk dictionaries: page-local id -> chunk id, the page's chunk ids, its value section, and scratch for a reorder
   std::vector<uint32_t> remap_, ids_;
   detail::Bytes chunk_values_, reorder_data_, reorder_dict_;
+#if PAGEENCODE_BIG_ENDIAN
+  detail::Bytes plain_le_, dict_le_;   // a PLAIN section and a chunk page's new entries, little-endian
+  ByteView plain_section(const Page& page, size_t n) {
+    const size_t w = value_width(page.type);
+    plain_le_.resize(n * w);
+    detail::reverse_each_value(plain_le_.data(), static_cast<const uint8_t*>(page.values), n, w);
+    return {plain_le_.data(), plain_le_.size()};
+  }
+#endif
 
   // A page-local dictionary encoding (r) rewritten against the chunk's dictionary.
   EncodedPage to_chunk(const Page& page, EncodedPage r, ChunkDictionary& d) {
@@ -135,7 +156,11 @@ class Encoder {
     // Conservative: as if every distinct value of the page were new.
     if (ndv > (d.limit_ - before * sizeof(U)) / sizeof(U)) {
       r.encoding = Encoding::Plain;   // past the dictionary's limit: not dictionary-encoded
+#if PAGEENCODE_BIG_ENDIAN
+      r.values = plain_section(page, n);
+#else
       r.values = {static_cast<const uint8_t*>(page.values), n * sizeof(U)};
+#endif
       r.dictionary = {};
       return r;
     }
@@ -144,8 +169,12 @@ class Encoder {
       // The chunk's first dictionary page: its page-local encoding is already right (ids 0..ndv-1 into its own
       // values, in the order picked), so keep it and append its dictionary as it is.
       for (size_t j = 0; j < ndv; ++j) {
+#if PAGEENCODE_BIG_ENDIAN
+        const U v = detail::load_le<U>(r.dictionary.data + j * sizeof(U));
+#else
         U v;
         std::memcpy(&v, r.dictionary.data + j * sizeof(U), sizeof(U));
+#endif
         values.push_back(v);
         d.note_order(v, is_float, j == 0);
       }
@@ -187,7 +216,13 @@ class Encoder {
     chunk_values_.push_back(uint8_t(w));
     detail::codec::hybrid_encode(ids_.data(), n, w, chunk_values_);
     r.values = {chunk_values_.data(), chunk_values_.size()};
+#if PAGEENCODE_BIG_ENDIAN
+    dict_le_.resize((values.size() - before) * sizeof(U));
+    detail::copy_to_le(dict_le_.data(), values.data() + before, values.size() - before);
+    r.dictionary = {dict_le_.data(), dict_le_.size()};
+#else
     r.dictionary = {reinterpret_cast<const uint8_t*>(values.data() + before), (values.size() - before) * sizeof(U)};
+#endif
     return r;
   }
 
@@ -199,6 +234,7 @@ class Encoder {
     if (page.n_nulls > page.n_rows) throw Error("pageencode: more nulls than rows");
     if (!page.values && page.n_nulls < page.n_rows) throw Error("pageencode: no values");
     if (!page.nullable && (page.validity || page.n_nulls)) throw Error("pageencode: nulls in a required column");
+    if (!page.write_levels) return int(page.type);   // validity is not read: n_nulls only informs the model
     if (!page.validity) {
       if (page.n_nulls) throw Error("pageencode: nulls without a validity bitmap");
     } else if (detail::levels::count_nulls(page.validity, page.n_rows) != page.n_nulls) {
@@ -219,10 +255,14 @@ class Encoder {
     EncodedPage r;
     r.type = page.type; r.encoding = e; r.n_rows = page.n_rows; r.n_nulls = page.n_nulls;
     const size_t n = page.n_rows - page.n_nulls;
+#if PAGEENCODE_BIG_ENDIAN
+    if (e == Encoding::Plain) r.values = plain_section(page, n);
+#else
     if (e == Encoding::Plain) r.values = {static_cast<const uint8_t*>(page.values), n * value_width(page.type)};
+#endif
     else r.values = {enc.data.data(), enc.data.size()};
     if (e == Encoding::Dictionary || e == Encoding::DictionarySorted) r.dictionary = {enc.dict.data(), enc.dict.size()};
-    if (page.nullable) {
+    if (page.nullable && page.write_levels) {
       levels_.resize(detail::levels::max_bytes(page.n_rows));
       const size_t got = detail::levels::encode_levels(page.validity, page.n_rows, page.n_nulls, levels_.data(), ls_);
       r.levels = {levels_.data(), got};

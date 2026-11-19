@@ -107,7 +107,9 @@ static void same(const std::vector<uint32_t>& ids, int w) {
     for (uint32_t v : ids) mx = std::max(mx, v);
     std::vector<uint32_t> dict(size_t(mx) + 1), back(ids.size());
     for (size_t j = 0; j < dict.size(); ++j) dict[j] = uint32_t(j * 3 + 1);
-    codec::dict_decode<uint32_t>(b.data(), b.size(), reinterpret_cast<const uint8_t*>(dict.data()), dict.size() * 4, ids.size(), back.data());
+    std::vector<uint8_t> page_dict(dict.size() * 4);   // as a dictionary page stores it: little-endian
+    for (size_t j = 0; j < dict.size(); ++j) for (int k = 0; k < 4; ++k) page_dict[4 * j + k] = uint8_t(dict[j] >> (8 * k));
+    codec::dict_decode<uint32_t>(b.data(), b.size(), page_dict.data(), page_dict.size(), ids.size(), back.data());
     for (size_t j = 0; j < ids.size(); ++j) if (back[j] != dict[ids[j]]) { CHECK(false, "n %zu w %d: decodes wrong at %zu", ids.size(), w, j); break; }
 }
 static int width(uint32_t ndv) { return ndv > 1 ? codec::bits_for(uint64_t(ndv - 1)) : 0; }
@@ -139,9 +141,9 @@ static void bits_case(const std::vector<uint8_t>& bm, size_t n, bool pass_null) 
     // decodes back (as dictionary ids into {0, 1} at width 1, for any n)
     std::vector<uint8_t> data = {1};
     data.insert(data.end(), got.begin(), got.end());
-    const uint32_t dict[2] = {0, 1};
+    const uint8_t dict[8] = {0, 0, 0, 0, 1, 0, 0, 0};   // the values 0 and 1, little-endian as a dictionary page
     std::vector<uint32_t> back(n);
-    codec::dict_decode<uint32_t>(data.data(), data.size(), reinterpret_cast<const uint8_t*>(dict), 8, n, back.data());
+    codec::dict_decode<uint32_t>(data.data(), data.size(), dict, 8, n, back.data());
     for (size_t i = 0; i < n; ++i) if (back[i] != uint32_t(bm[i >> 3] >> (i & 7) & 1)) { CHECK(false, "n %zu: level %zu decodes wrong", n, i); break; }
 }
 static void hybrid_encoder_api() {

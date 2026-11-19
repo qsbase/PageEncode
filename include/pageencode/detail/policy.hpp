@@ -149,6 +149,9 @@ struct State {
   Codecs cd; Bytes zout; Encoded enc[NCAND]; float out[feat::NOUT], meta[NMETA];
   size_t esz[NCAND] = {}, edict[NCAND] = {}, tsz[NCAND] = {};   // this page's ENC encoded and dictionary bytes, TRIAL stored bytes
   std::vector<float> x; std::vector<uint8_t> bins; double P[16]; float acc[16];
+#if PAGEENCODE_BIG_ENDIAN
+  Bytes le;   // the page's values little-endian, as a candidate not coded is stored (PLAIN)
+#endif
   feat::Scratch<uint32_t> s32; feat::Scratch<uint64_t> s64; feat::Sample<uint32_t> m32[3]; feat::Sample<uint64_t> m64[3];
 };
 
@@ -178,12 +181,23 @@ inline int pick(const Plan& M, State& w, const uint8_t* src, size_t n, size_t ro
     static const uint8_t empty = 0; w.zout.resize(ZSTD_compressBound(len));
     return zcheck(ZSTD_compressCCtx(z, w.zout.data(), w.zout.size(), len ? p : &empty, len, G.triallevel)); };
   done = 0;
+#if PAGEENCODE_BIG_ENDIAN
+  bool le_done = false;
+#endif
   for (int c = 0; c < NCAND; c++) if ((G.encmask | G.trialmask) >> c & 1) {
     Encoded* enc = w.enc; const Encoding e = candidate(phys, c);
     const bool coded = w.cd.encode(phys, e, src, n, enc[c]); if (coded) done |= 1u << c;
     w.esz[c] = coded ? enc[c].data.size() + enc[c].dict.size() : n * W; w.edict[c] = coded ? enc[c].dict.size() : 0;
     if (G.trialmask >> c & 1) {
+#if PAGEENCODE_BIG_ENDIAN
+      if (!coded && !le_done) {
+        w.le.resize(n * W); le_done = true;
+        if (W == 4) copy_to_le(w.le.data(), (const U32*)src, n); else copy_to_le(w.le.data(), (const U64*)src, n);
+      }
+      w.tsz[c] = coded ? zsize(enc[c].data.data(), enc[c].data.size()) : zsize(w.le.data(), n * W);
+#else
       w.tsz[c] = coded ? zsize(enc[c].data.data(), enc[c].data.size()) : zsize(src, n * W);
+#endif
       if (e == Encoding::Dictionary || e == Encoding::DictionarySorted) w.tsz[c] += zsize(enc[c].dict.data(), enc[c].dict.size());   // also an empty one
     }
   }

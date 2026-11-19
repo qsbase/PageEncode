@@ -50,7 +50,11 @@ class Decoder {
     switch (page.encoding) {
       case Encoding::Plain:
         if (size != bytes) fail("PLAIN size does not match the page");
+#if PAGEENCODE_BIG_ENDIAN
+        detail::reverse_each_value(out, in, n, w);
+#else
         if (bytes) std::memcpy(out, in, bytes);
+#endif
         break;
       case Encoding::ByteStreamSplit: detail::codec::bss_decode(in, size, n, w, out); break;
       case Encoding::DeltaBinaryPacked:

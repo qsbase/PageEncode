@@ -36,7 +36,18 @@ inline std::vector<Group> parse(const uint8_t* p, size_t size, int ncol) {
       const int n = in.get<int32_t>(), d = in.get<int32_t>(), nl = in.get<int32_t>(), fmt = in.get<int32_t>();
       if (n < 1 || n > 65535 || d < 0 || d > 30 || nl < 1 || nl > n || fmt < 0 || fmt > 2) fail("bad tree");
       g.off.push_back(uint32_t(g.nodes.size())); g.loff.push_back(uint32_t(g.leaves.size() / size_t(g.K))); g.depth.push_back(d);
-      const size_t o = g.nodes.size(); g.nodes.resize(o + size_t(n)); in.get_array(&g.nodes[o], size_t(n));
+      const size_t o = g.nodes.size(); g.nodes.resize(o + size_t(n));
+#if PAGEENCODE_BIG_ENDIAN
+      {   // the file's 8-byte nodes, little-endian, field by field
+        const uint8_t* q = in.take(size_t(n) * sizeof(Node));
+        for (int k = 0; k < n; k++) {
+          Node& w = g.nodes[o + size_t(k)]; const uint8_t* b = q + size_t(k) * sizeof(Node);
+          w.lf = load_le<uint16_t>(b); w.bin = b[2]; w.flags = b[3]; w.right = load_le<uint16_t>(b + 4); w.leaf = load_le<uint16_t>(b + 6);
+        }
+      }
+#else
+      in.get_array(&g.nodes[o], size_t(n));
+#endif
       for (int k = 0; k < n; k++) { const Node& w = g.nodes[o + size_t(k)];
         // every field the walker reads: it reads bins[lf] at every step, also on a leaf, whose lf must be 0 (bins holds
         // at least one entry); a leaf's right offset is 0, so the walker stays on it
