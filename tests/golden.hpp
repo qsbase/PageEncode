@@ -1,4 +1,8 @@
-#pragma once
+// The golden cases: synthetic pages grouped by (type, distribution, encoding), each group's encoded bytes (values,
+// dictionary, levels; every size and null pattern) folded into one FNV-1a hash. tests/golden.tsv stores the reference
+// hashes, including rounded dictionary ID widths.
+#ifndef PAGEENCODE_TESTS_GOLDEN_HPP
+#define PAGEENCODE_TESTS_GOLDEN_HPP
 #include "gen.hpp"
 
 namespace golden {
@@ -40,3 +44,5 @@ inline const char* encoding_name(pageencode::Encoding e) {
 }
 
 }  // namespace golden
+
+#endif  // PAGEENCODE_TESTS_GOLDEN_HPP

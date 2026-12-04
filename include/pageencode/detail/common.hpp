@@ -1,5 +1,6 @@
-#pragma once
-#include <zstd.h>
+// Shared internals: no-init byte buffers, errors, CPU dispatch, byte helpers, and bounded reads of untrusted bytes.
+#ifndef PAGEENCODE_DETAIL_COMMON_HPP
+#define PAGEENCODE_DETAIL_COMMON_HPP
 #include "../types.hpp"
 #include <algorithm>
 #include <array>
@@ -16,10 +17,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#if !defined(PAGEENCODE_ALLOW_ANY_ZSTD) && ZSTD_VERSION_NUMBER != 10507
-#error "PageEncode needs zstd 1.5.7: the models read zstd's compressed sizes. Define PAGEENCODE_ALLOW_ANY_ZSTD to override."
-#endif
 
 namespace pageencode {
 namespace detail {
@@ -54,6 +51,12 @@ using Bytes = std::vector<uint8_t, NoInit<uint8_t>>;
 // Every error: malformed input, a corrupt model, a bad argument. Cold, so the checks' branches are laid out as not taken.
 [[noreturn]] __attribute__((cold, noinline)) inline void fail(const std::string& msg) { throw Error("pageencode: " + msg); }
 
+// ---------------------------------------------------------- CPU dispatch
+// Runtime dispatch for the hot kernels (feature kernel, ALP, BSS, DBP): each body is an always-inline template,
+// instantiated once plain and once inside a function compiled for AVX2 (target attribute, no build flags), and the
+// AVX2 copy is taken only on CPUs that report AVX2 (checked once). AVX2 adds lanes
+// only (no FMA), so both copies give identical output; the environment variable PAGEENCODE_NO_AVX2=1 forces the plain
+// copies (to check that). Elsewhere (arm64 has NEON as baseline) only the plain copies exist.
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define PAGEENCODE_X86_DISPATCH 1
 #define PAGEENCODE_AVX2 __attribute__((target("avx2")))
@@ -239,22 +242,7 @@ struct Reader {
     }
 };
 
-// ------------------------------------------------------------ zstd
-
-struct CCtxFree {
-    void operator()(ZSTD_CCtx* c) const { ZSTD_freeCCtx(c); }
-};
-using CCtxPtr = std::unique_ptr<ZSTD_CCtx, CCtxFree>;
-inline CCtxPtr make_cctx() {
-    ZSTD_CCtx* c = ZSTD_createCCtx();
-    if (!c) throw std::bad_alloc();
-    return CCtxPtr(c);
-}
-// A zstd return value checked (none is expected: valid levels and buffers above the bound).
-inline size_t zcheck(size_t r) {
-    if (ZSTD_isError(r)) fail(std::string("zstd: ") + ZSTD_getErrorName(r));
-    return r;
-}
-
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_COMMON_HPP

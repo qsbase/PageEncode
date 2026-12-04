@@ -1,5 +1,13 @@
-#pragma once
+// Bit packing of 32-value groups at every width, with AVX2 unpack tables (DBP, DICT indices, ALP).
+#ifndef PAGEENCODE_DETAIL_CODEC_BITPACK_HPP
+#define PAGEENCODE_DETAIL_CODEC_BITPACK_HPP
 #include "../common.hpp"
+#if defined(__SSE2__) && !PAGEENCODE_BIG_ENDIAN
+#include <emmintrin.h>
+#define PAGEENCODE_SSE2_PACK 1
+#else
+#define PAGEENCODE_SSE2_PACK 0
+#endif
 
 namespace pageencode {
 namespace detail {
@@ -63,6 +71,37 @@ PAGEENCODE_INLINE const uint8_t* unpack32_w(const uint8_t* in, U* out) {
     }
 }
 
+#if PAGEENCODE_SSE2_PACK
+// 32-bit values at 4, 8 or 16 bits with SSE2 packs (x86-64's baseline, so also at -O2, where the shift loop below does
+// not vectorize). The values fit in W bits, so the saturating packs never saturate: at 16 bits each value is moved
+// into int16's range first and back after.
+template <int W>
+PAGEENCODE_INLINE uint8_t* pack32_sse2(const uint32_t* in, uint8_t* out) {
+    auto ld = [in](int k) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 4 * k)); };
+    if constexpr (W == 16) {
+        const __m128i bias32 = _mm_set1_epi32(32768), bias16 = _mm_set1_epi16(int16_t(-32768));
+        for (int k = 0; k < 8; k += 2) {
+            const __m128i r = _mm_packs_epi32(_mm_sub_epi32(ld(k), bias32), _mm_sub_epi32(ld(k + 1), bias32));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * k), _mm_xor_si128(r, bias16));
+        }
+        return out + 64;
+    } else {
+        const __m128i lo = _mm_packus_epi16(_mm_packs_epi32(ld(0), ld(1)), _mm_packs_epi32(ld(2), ld(3)));   // a byte each
+        const __m128i hi = _mm_packus_epi16(_mm_packs_epi32(ld(4), ld(5)), _mm_packs_epi32(ld(6), ld(7)));
+        if constexpr (W == 8) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out), lo);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16), hi);
+            return out + 32;
+        } else {   // W == 4: in each 16-bit lane even | odd << 8 becomes even | odd << 4
+            const __m128i m = _mm_set1_epi16(0x0F), mh = _mm_set1_epi16(0xF0);
+            auto nib = [&](__m128i x) { return _mm_or_si128(_mm_and_si128(x, m), _mm_and_si128(_mm_srli_epi16(x, 4), mh)); };
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_packus_epi16(nib(lo), nib(hi)));
+            return out + 16;
+        }
+    }
+}
+#endif
+
 // Pack 32 values of W bits (LSB first) into exactly 4 * W bytes. Values must
 // fit in W bits.
 template <class U, int W>
@@ -76,6 +115,10 @@ uint8_t* pack32_w(const U* in, uint8_t* out) {
         std::memcpy(out, in, 32 * sizeof(U));
 #endif
         return out + 32 * sizeof(U);
+#if PAGEENCODE_SSE2_PACK
+    } else if constexpr (sizeof(U) == 4 && (W == 4 || W == 8 || W == 16)) {
+        return pack32_sse2<W>(reinterpret_cast<const uint32_t*>(in), out);
+#endif
     } else {
         uint64_t acc = 0;
         unsigned bits = 0;
@@ -174,3 +217,5 @@ void unpack_tail(const uint8_t* in, size_t n, int w, U* out) {
 }  // namespace codec
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_CODEC_BITPACK_HPP

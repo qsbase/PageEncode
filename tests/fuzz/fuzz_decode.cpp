@@ -13,9 +13,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const size_t dn = in.take(2), ln = in.take(2);
   const auto dict = in.bytes(dn), lev = in.bytes(ln), vals = in.bytes(in.n);
   e.dictionary = {dict.data(), dict.size()}; e.levels = {lev.data(), lev.size()}; e.values = {vals.data(), vals.size()};
-  const bool counts_ok = e.n_rows < max_rows && e.n_nulls <= e.n_rows;
+  const bool counts_ok = e.n_rows < max_page_rows && e.n_nulls <= e.n_rows;
   const size_t rows = counts_ok ? e.n_rows : 64, nv = counts_ok ? e.n_rows - e.n_nulls : 64;
-  auto out = fuzz::exact(nv * 8 + (flags & 1)), validity = fuzz::exact(Decoder::validity_bytes(rows));
+  auto out = fuzz::exact(nv * value_width(e.type) + (flags & 1)), validity = fuzz::exact(Decoder::validity_bytes(rows));
   try { Decoder().decode(e, out.data() + (flags & 1), (flags & 2) ? nullptr : validity.data()); } catch (const Error&) {}
   return 0;
 }

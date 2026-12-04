@@ -1,4 +1,6 @@
-#pragma once
+// ALP for doubles (parquet-format 2.14.0): sampled exponent/factor search, bit-packed integers, exceptions.
+#ifndef PAGEENCODE_DETAIL_CODEC_ALP_HPP
+#define PAGEENCODE_DETAIL_CODEC_ALP_HPP
 #include "../common.hpp"
 #include "bitpack.hpp"
 
@@ -354,6 +356,7 @@ PAGEENCODE_INLINE void alp_encode_body(const double* v, size_t n, AlpScratch& s,
                 }
             }
         }
+        if (out.size() - offsets_at > UINT32_MAX) fail("ALP: the page is too large for its 32-bit offsets");   // past 4 GiB
         const uint32_t offset = uint32_t(out.size() - offsets_at);
 #if PAGEENCODE_BIG_ENDIAN
         store_le(out.data() + offsets_at + k * 4, offset);
@@ -443,3 +446,5 @@ inline void alp_decode(const uint8_t* p, size_t size, size_t n, double* out) {
 }  // namespace codec
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_CODEC_ALP_HPP

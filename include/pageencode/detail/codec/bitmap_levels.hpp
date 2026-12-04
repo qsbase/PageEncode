@@ -1,4 +1,17 @@
-#pragma once
+// Definition levels of a flat nullable column (max level 1) as DataPageV2 stores them: Parquet's RLE/bit-packed
+// hybrid at bit width 1, no length prefix. The input is a validity bitmap in Arrow's layout (bit i = 1 when row i is
+// non-null, least significant bit first, byte-aligned at the page's first row) of n rows, n < 2^20. Runs:
+//   RLE of L equal rows       varint(L << 1), then 1 value byte          hdr(2L) + 1 bytes
+//   bit-packed of g groups    varint(g << 1 | 1), then g bytes (8g rows)  hdr(2g + 1) + g bytes
+// Only the last run may cover rows past n (a bit-packed run padded with 0s).
+//   encode_levels  the smallest encoding, with a fast path
+//                  for pages without nulls or all null: one RLE run.
+//   decode_levels  the bitmap back, a word at a time.
+// Little-endian; padding bits past row n in the bitmap's last byte may hold anything.
+#ifndef PAGEENCODE_DETAIL_CODEC_BITMAP_LEVELS_HPP
+#define PAGEENCODE_DETAIL_CODEC_BITMAP_LEVELS_HPP
+#include "../../types.hpp"
+#include "../common.hpp"
 #include <array>
 #include <algorithm>
 #include <cstddef>
@@ -26,6 +39,8 @@ inline size_t count_nulls(const uint8_t* bm, size_t n) {
     if (n & 7) ones += size_t(__builtin_popcount(bm[full] & ((1u << (n & 7)) - 1)));
     return n - ones;
 #else
+    // Without a popcount instruction, count eight bytes at a time to avoid per-byte library calls. Accumulate
+    // the per-byte counts of 16 words before folding them. Each byte stays at or below 128.
     constexpr uint64_t m1 = 0x5555555555555555ull, m2 = 0x3333333333333333ull, m4 = 0x0f0f0f0f0f0f0f0full, m8 = 0x00ff00ff00ff00ffull;
     auto bytes = [](uint64_t w) { w -= (w >> 1) & m1; w = (w & m2) + ((w >> 2) & m2); return (w + (w >> 4)) & m4; };   // a count per byte
     auto fold = [](uint64_t a) { a = (a & m8) + ((a >> 8) & m8); return size_t((a * 0x0001000100010001ull) >> 48); };  // their sum
@@ -391,3 +406,151 @@ inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) 
 }  // namespace levels
 }  // namespace detail
 }  // namespace pageencode
+
+// A page's definition levels at any size (the exact encoder above is exact, and proven, only below max_rows rows):
+//   encode      one RLE run without nulls or with every row null; below max_rows rows the smallest encoding
+//               (levels::encode_levels); from max_rows on encode_greedy.
+//   max_bytes   the bytes encode may write for n rows (encode_greedy's include 8 bytes of slack it may store past its
+//               output).
+// The bitmap is n bits, Arrow's layout, (n + 7) / 8 bytes; bits past row n may hold anything and are not read as rows.
+// Decoding needs nothing new: levels::decode_levels reads any valid stream of any length.
+//
+// encode_greedy, the rule: walk the maximal runs of equal rows. A run of L rows starting `open` rows into a literal
+// group first tops the group up (take = min(L, 8 - open) rows, 0 when the group is closed); if L - take >= 24 rows are
+// left they become one RLE run, else the run stays in the literal. Each stretch between RLE runs is one bit-packed run
+// (no cap on its groups), its last group padded with 0 only at the page's end. 24 rows: the least that pays for an RLE
+// run (2 bytes up to 63 rows) and the literal header it starts.
+// The scan: per 64-row word the change bits d (bit i: row i differs from row i + 1); a change ends a run of 24+ rows
+// when the 23 change bits before it are clear (d smeared, and the changes in the previous word's last 23 rows), so
+// short runs are never visited; a word without a change skips the words equal to it, four at a time.
+// The bound: an RLE run of L >= 24 rows costs varint(2L) + 1 <= L/8 - 1 bytes, at most the literal bytes it replaces
+// less the header of the literal after it when that literal has fewer than 64 groups (a 1-byte header); longer
+// literals (512+ rows each) add at most 4 more header bytes. So encode_greedy writes at most nb + nb/64 + 6 bytes.
+
+namespace pageencode {
+namespace detail {
+namespace page_levels {
+
+constexpr size_t greedy_rle = 24;   // the least rows an RLE run takes
+
+inline size_t max_bytes(size_t n) {
+    const size_t nb = (n + 7) / 8;
+    return n < max_rows ? levels::max_bytes(n) : nb + nb / 64 + 24;
+}
+
+// Uniform levels use a single RLE packet: at most ten VLQ bytes and one value byte.
+inline size_t max_bytes(size_t n, size_t zeros) {
+    if (n == 0) return 0;
+    return zeros == 0 || zeros == n ? 11 : max_bytes(n);
+}
+
+// 64 rows from row i (bit 0 = row i), reading only the bitmap's nb bytes (missing bytes as 0)
+inline uint64_t rows64(const uint8_t* bm, size_t nb, size_t i) {
+    const size_t b = i >> 3; const int s = int(i & 7);
+    uint64_t w, hi;
+    if (b + 9 <= nb) { w = load_le<uint64_t>(bm + b); hi = bm[b + 8]; }
+    else { w = b < nb ? load_le_low(bm + b, std::min<size_t>(8, nb - b)) : 0; hi = b + 8 < nb ? bm[b + 8] : 0; }
+    return s ? w >> s | hi << (64 - s) : w;
+}
+
+// y | y << 1 | ... | y << (S - 1), by doubling
+template <size_t S, size_t Have = 1> PAGEENCODE_INLINE uint64_t smear(uint64_t y) {
+    if constexpr (Have >= S) return y;
+    else if constexpr (2 * Have <= S) return smear<S, 2 * Have>(y | y << Have);
+    else return y | y << (S - Have);
+}
+
+class Greedy {
+ public:
+    Greedy(const uint8_t* bm, size_t n, uint8_t* out) : bm_(bm), n_(n), nb_((n + 7) / 8), out_(out), p_(out) {}
+
+    size_t encode() {
+        if (!n_) return 0;
+        const size_t nw = (n_ + 63) / 64;
+        size_t start = 0, k = 0;   // start: the row after the last change before the current word
+        for (; k + 1 < nw; ++k) {   // interior words: the next word's first byte exists
+            const uint64_t x = load_le<uint64_t>(bm_ + 8 * k);
+            const uint64_t d = x ^ (x >> 1 | uint64_t(bm_[8 * k + 8] & 1) << 63);
+            if (d) { word(x, d, 64 * k, start); continue; }
+            // no change: skip the next words equal to x while the word after each starts with x's row
+            while (k + 5 < nw) {
+                const uint8_t* q = bm_ + 8 * k + 8;
+                const uint64_t a = load_le<uint64_t>(q) ^ x, b = load_le<uint64_t>(q + 8) ^ x, c = load_le<uint64_t>(q + 16) ^ x,
+                               e = load_le<uint64_t>(q + 24) ^ x;
+                if ((a | b | c | e | ((q[32] ^ x) & 1)) != 0) break;
+                k += 4;
+            }
+        }
+        {   // the last word: rows past n masked off, a change at row n - 1 ends the last run
+            const size_t r0 = 64 * k;
+            const uint64_t x = rows64(bm_, nb_, r0);
+            const int t = int(n_ - 1 - r0);
+            uint64_t d = x ^ (x >> 1);
+            d = (t < 63 ? d & ((uint64_t(1) << t) - 1) : d) | uint64_t(1) << t;
+            word(x, d, r0, start);
+        }
+        if (last_ < n_) {   // the last literal, its padding past row n cleared
+            const size_t g = (n_ - last_ + 7) / 8;
+            p_ = levels::put_vlq(p_, uint64_t(g) << 1 | 1);
+            p_ = levels::put_rows(p_, bm_, n_, last_, g);
+        }
+        return size_t(p_ - out_);
+    }
+
+ private:
+    static constexpr size_t T = greedy_rle;
+    const uint8_t* bm_;
+    size_t n_, nb_;
+    uint8_t* out_;
+    uint8_t* p_;
+    size_t last_ = 0;   // the first row not yet written
+
+    // one word's changes d (rows r0 .. r0 + 63), its rows x
+    PAGEENCODE_INLINE void word(uint64_t x, uint64_t d, size_t r0, size_t& start) {
+        const size_t dist = r0 - start;   // rows before the word since the last change
+        const uint64_t carry = dist >= T - 1 ? 0 : (uint64_t(2) << (T - 2 - dist)) - 1;
+        uint64_t ends = d & ~(smear<T - 1>(d << 1) | carry);   // changes that end a run of T+ rows
+        while (ends) {
+            const int i = __builtin_ctzll(ends);
+            const uint64_t below = d & ((uint64_t(1) << i) - 1);
+            const size_t s = below ? r0 + size_t(64 - __builtin_clzll(below)) : start;
+            run(s, r0 + size_t(i) + 1, int(x >> i & 1));
+            ends &= ends - 1;
+        }
+        start = r0 + size_t(64 - __builtin_clzll(d));
+    }
+    // a maximal run [s, e) of value v
+    PAGEENCODE_INLINE void run(size_t s, size_t e, int v) {
+        const size_t L = e - s, open = (8 - ((s - last_) & 7)) & 7, take = open < L ? open : L;
+        if (L - take < T) return;
+        literal(s + take);
+        p_ = levels::put_vlq(p_, uint64_t(L - take) << 1);
+        *p_++ = uint8_t(v);
+        last_ = e;
+    }
+    // rows [last_, to), a multiple of 8 rows before the page's end: 8-byte stores (the last may run up to 7 bytes past)
+    PAGEENCODE_INLINE void literal(size_t to) {
+        const size_t g = (to - last_) >> 3;
+        if (!g) return;
+        p_ = levels::put_vlq(p_, uint64_t(g) << 1 | 1);
+        size_t a = last_;
+        uint8_t* q = p_;
+        p_ += g;
+        for (; q < p_; q += 8, a += 64) store_le(q, rows64(bm_, nb_, a));
+        last_ = to;
+    }
+};
+
+// out: max_bytes(n) bytes
+inline size_t encode_greedy(const uint8_t* bm, size_t n, uint8_t* out) { return Greedy(bm, n, out).encode(); }
+
+inline size_t encode(const uint8_t* bm, size_t n, size_t n_nulls, uint8_t* out, levels::Scratch& s) {
+    if (n < max_rows || n_nulls == 0 || n_nulls == n) return levels::encode_levels(bm, n, n_nulls, out, s);
+    return encode_greedy(bm, n, out);
+}
+
+}  // namespace page_levels
+}  // namespace detail
+}  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_CODEC_BITMAP_LEVELS_HPP

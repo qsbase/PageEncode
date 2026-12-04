@@ -2,7 +2,9 @@
 //   "PEMODEL\0"  u32 format version (1)  u32 metadata size, metadata (JSON, not parsed here)  u32 type (0 int32,
 //   1 int64, 2 double)  genome  policy  u32 trees size, trees
 // with nothing after the trees. Every field is checked before it is used; the decompressed size is capped.
-#pragma once
+#ifndef PAGEENCODE_DETAIL_MODEL_FILE_HPP
+#define PAGEENCODE_DETAIL_MODEL_FILE_HPP
+#include "model_zstd.hpp"
 #include "common.hpp"
 #include "policy.hpp"
 #include "trees.hpp"
@@ -57,3 +59,5 @@ inline Contents parse(const uint8_t* p, size_t n) {
 }  // namespace model_file
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_MODEL_FILE_HPP

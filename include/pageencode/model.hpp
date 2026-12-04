@@ -1,11 +1,13 @@
 // Model: an encoding selector for one physical type, loaded from a model file. See docs/API.md.
-#pragma once
+#ifndef PAGEENCODE_MODEL_HPP
+#define PAGEENCODE_MODEL_HPP
 #include "types.hpp"
 #include "detail/model_file.hpp"
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pageencode {
@@ -25,8 +27,9 @@ class Model {
   }
 
   PhysicalType type() const { return PhysicalType(c_->plan.type); }
-  // ns per byte: the time + alpha x bytes trade-off used by the model
+  // ns per byte: the model's weight for stored bytes
   double alpha() const { return c_->plan.pol.alpha; }
+  // the file's JSON metadata, as stored
   const std::string& metadata() const { return c_->metadata; }
 
  private:
@@ -37,3 +40,5 @@ class Model {
 };
 
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_MODEL_HPP

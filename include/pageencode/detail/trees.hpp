@@ -1,4 +1,7 @@
-#pragma once
+// The compact tree model: its parser (every field the walker reads is checked, so a corrupt or untrusted model is
+// refused, not run) and the walker.
+#ifndef PAGEENCODE_DETAIL_TREES_HPP
+#define PAGEENCODE_DETAIL_TREES_HPP
 #include "common.hpp"
 
 namespace pageencode {
@@ -105,3 +108,5 @@ inline void walk(const Group& g, const float* x, uint8_t* bins, float* acc) {
 }  // namespace trees
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_TREES_HPP

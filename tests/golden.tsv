@@ -7,18 +7,18 @@ int32	constant	DICT_SORTED	31	ed3ec4d9eebfa370
 int32	small	PLAIN	31	84bedb8ffedf8b4a
 int32	small	BSS	31	ddbec294bdd776ac
 int32	small	DBP	31	6f3b6530ec5d73be
-int32	small	DICT	31	cacefb00c14f5bc
-int32	small	DICT_SORTED	31	c634d020770b3253
+int32	small	DICT	31	dbe87e974fb02b6f
+int32	small	DICT_SORTED	31	6dc4953c898e0e9
 int32	wide	PLAIN	31	7c9986a0b634c91
 int32	wide	BSS	31	789023243b6cc17d
 int32	wide	DBP	31	98103042a51bae2f
-int32	wide	DICT	31	3c4ad62cba4eae3c
-int32	wide	DICT_SORTED	31	df0f79cadd3b3ab9
+int32	wide	DICT	31	dfd757cae5940a66
+int32	wide	DICT_SORTED	31	926133f9ba8b4c7e
 int32	sorted	PLAIN	31	6a582cf2bf5add49
 int32	sorted	BSS	31	8811f374e58ab975
 int32	sorted	DBP	31	1b10a61d4c11d79c
-int32	sorted	DICT	31	79128eb84b04aff5
-int32	sorted	DICT_SORTED	31	79128eb84b04aff5
+int32	sorted	DICT	31	e11a7604b35a8f04
+int32	sorted	DICT_SORTED	31	93c95df65a1570cf
 int32	few distinct	PLAIN	31	9ab8fcd9ff158290
 int32	few distinct	BSS	31	bfb7004e1e4f72d8
 int32	few distinct	DBP	31	944379d2197bed54
@@ -27,18 +27,18 @@ int32	few distinct	DICT_SORTED	31	654c0e1eb318991c
 int32	decimals	PLAIN	31	38f1ca24238119a1
 int32	decimals	BSS	31	c2bee797541f4c79
 int32	decimals	DBP	31	2cc85ca08989ca56
-int32	decimals	DICT	31	994b8dd551cdf8d5
-int32	decimals	DICT_SORTED	31	1da3fc31aa5b5d05
+int32	decimals	DICT	31	6bfc7fa33f4916a5
+int32	decimals	DICT_SORTED	31	211a0edae388cd58
 int32	any bits	PLAIN	31	5473e69c45fa7ba9
 int32	any bits	BSS	31	2e8f58b63b6c38a7
 int32	any bits	DBP	31	beab02330edd6c81
-int32	any bits	DICT	31	9f3488cd9315c6a1
-int32	any bits	DICT_SORTED	31	423242066ce0a06
+int32	any bits	DICT	31	422c2665986a531
+int32	any bits	DICT_SORTED	31	183ce5f81dd75dc5
 int32	runs	PLAIN	31	5628b86f45801d02
 int32	runs	BSS	31	860a9f699cfd3cb0
 int32	runs	DBP	31	c6321a4751bd53b4
-int32	runs	DICT	31	d7d676b00cadf463
-int32	runs	DICT_SORTED	31	d7d676b00cadf463
+int32	runs	DICT	31	2652ca882c261fa9
+int32	runs	DICT_SORTED	31	2652ca882c261fa9
 int32	specials	PLAIN	31	2c2611dc4e6b7c68
 int32	specials	BSS	31	58ce3e883a2f6dcc
 int32	specials	DBP	31	261fb2ca0ef02c6a
@@ -52,18 +52,18 @@ int64	constant	DICT_SORTED	31	75827f1c584acde6
 int64	small	PLAIN	31	b4b1e915f7336c49
 int64	small	BSS	31	4c1b179f28885473
 int64	small	DBP	31	779fc78da6f31c4d
-int64	small	DICT	31	7b745c9cc15cf267
-int64	small	DICT_SORTED	31	a456ad16076f5f08
+int64	small	DICT	31	8c0fd784880b3f99
+int64	small	DICT_SORTED	31	fd0832365d93add6
 int64	wide	PLAIN	31	b8770ccc77694c74
 int64	wide	BSS	31	a5b672039a9a216a
 int64	wide	DBP	31	9b371f1d1ce8812e
-int64	wide	DICT	31	d66db9a6f0e1b303
-int64	wide	DICT_SORTED	31	b317ab5b98d8d820
+int64	wide	DICT	31	2f8c59c236b1aff
+int64	wide	DICT_SORTED	31	92fe47340e0bdba2
 int64	sorted	PLAIN	31	7eb63535707ea6e6
 int64	sorted	BSS	31	f2069e0412b27d3a
 int64	sorted	DBP	31	877f9bc072f9e59a
-int64	sorted	DICT	31	bea229b076f773f8
-int64	sorted	DICT_SORTED	31	bea229b076f773f8
+int64	sorted	DICT	31	a642678c891dd0a0
+int64	sorted	DICT_SORTED	31	4917603cb7bca8ef
 int64	few distinct	PLAIN	31	715ac890121efaa4
 int64	few distinct	BSS	31	3d6cb0653306478a
 int64	few distinct	DBP	31	74a7da399ea48941
@@ -72,23 +72,23 @@ int64	few distinct	DICT_SORTED	31	86f270906e6fad79
 int64	decimals	PLAIN	31	a3e9fa713a902ed
 int64	decimals	BSS	31	b19f5e84725728a1
 int64	decimals	DBP	31	d870d7f1e4036789
-int64	decimals	DICT	31	70392a60bf5e9b06
-int64	decimals	DICT_SORTED	31	b5289dfbacc3d10f
+int64	decimals	DICT	31	907018550feaa6c9
+int64	decimals	DICT_SORTED	31	c156a14192fd15b8
 int64	any bits	PLAIN	31	21eda3d55ee9d634
 int64	any bits	BSS	31	1708dbc21c6bb04a
 int64	any bits	DBP	31	90c6853d5fdc8406
-int64	any bits	DICT	31	7d70c7f9ffede31f
-int64	any bits	DICT_SORTED	31	7c045b3cdeeb34e9
+int64	any bits	DICT	31	db4b9c913935b80a
+int64	any bits	DICT_SORTED	31	1944d1d669e1c94f
 int64	runs	PLAIN	31	4c232956aaf56e71
 int64	runs	BSS	31	b7a8af5d481b965d
 int64	runs	DBP	31	28fc91b2b1fd208b
-int64	runs	DICT	31	c4c26c3f8da4456
-int64	runs	DICT_SORTED	31	c4c26c3f8da4456
+int64	runs	DICT	31	a7715e9fe088732f
+int64	runs	DICT_SORTED	31	a7715e9fe088732f
 int64	specials	PLAIN	31	a42695ef56b48f80
 int64	specials	BSS	31	f189f48585ce08f0
 int64	specials	DBP	31	c7fb33c02cd231b1
-int64	specials	DICT	31	98e67ef2252f8ac0
-int64	specials	DICT_SORTED	31	4ad2e63abe1c105a
+int64	specials	DICT	31	e193eca67a150f86
+int64	specials	DICT_SORTED	31	434390344e2b6abb
 double	constant	PLAIN	31	456efb1346d9b42a
 double	constant	BSS	31	a57920e40b7fedce
 double	constant	DICT	31	1e0ebee607953c6d
@@ -96,18 +96,18 @@ double	constant	DICT_SORTED	31	1e0ebee607953c6d
 double	constant	ALP	31	eb72813405fcdb44
 double	small	PLAIN	31	dd0a576ae7ff608d
 double	small	BSS	31	e392677327bef1f1
-double	small	DICT	31	8d4780bbb11d9595
-double	small	DICT_SORTED	31	78a457012f7689db
+double	small	DICT	31	ec5e1c5538d77519
+double	small	DICT_SORTED	31	675db3eadd26ec5
 double	small	ALP	31	b13a019411199378
 double	wide	PLAIN	31	5506fc1859ee3e7c
 double	wide	BSS	31	c70fb3a66d081e8e
-double	wide	DICT	31	f2c7270692f2bae1
-double	wide	DICT_SORTED	31	1afcfb75231cb962
+double	wide	DICT	31	882d5f05c414d2e6
+double	wide	DICT_SORTED	31	6b966ba96bb4ae1
 double	wide	ALP	31	f42afab6854da758
 double	sorted	PLAIN	31	cfc8420b0c2dd49e
 double	sorted	BSS	31	74f6d5d63e7bd2f4
-double	sorted	DICT	31	d28283eb11233996
-double	sorted	DICT_SORTED	31	d28283eb11233996
+double	sorted	DICT	31	29b173e1414e5231
+double	sorted	DICT_SORTED	31	2184f09e0611ed8a
 double	sorted	ALP	31	81b5c9a9097c2b75
 double	few distinct	PLAIN	31	ddaa43f1f242b5a
 double	few distinct	BSS	31	1b9da9b46f278788
@@ -116,21 +116,21 @@ double	few distinct	DICT_SORTED	31	5e542713b7ca9bb6
 double	few distinct	ALP	31	bd7e6efcc8adbf76
 double	decimals	PLAIN	31	90005dcfa5e72b1c
 double	decimals	BSS	31	e6b784fe6f2f4a28
-double	decimals	DICT	31	2fe1eb1d307ec0e2
-double	decimals	DICT_SORTED	31	7a0f17b07b425f9a
+double	decimals	DICT	31	1b7155ab44430420
+double	decimals	DICT_SORTED	31	7b73cc0b717e6a
 double	decimals	ALP	31	59eed976d85e502c
 double	any bits	PLAIN	31	4eee76a53c799c56
 double	any bits	BSS	31	7808733fb2193e32
-double	any bits	DICT	31	f2f2231ebd4f88b7
-double	any bits	DICT_SORTED	31	b0b25a0ef4d73a8a
+double	any bits	DICT	31	fc8ceee9f246eb17
+double	any bits	DICT_SORTED	31	be51f1b802739f94
 double	any bits	ALP	31	cfb74fef0b7c0915
 double	runs	PLAIN	31	efbec00c85c81e5a
 double	runs	BSS	31	78b05450287cd4a
-double	runs	DICT	31	95889a395930c283
-double	runs	DICT_SORTED	31	95889a395930c283
+double	runs	DICT	31	8101a04e37e7fa12
+double	runs	DICT_SORTED	31	8101a04e37e7fa12
 double	runs	ALP	31	71a9043ece565e39
 double	specials	PLAIN	31	15a6ee6f2f98ff4
 double	specials	BSS	31	565c27ee9fb27dd0
-double	specials	DICT	31	ae38a98bd5a9def3
-double	specials	DICT_SORTED	31	ededa4ab6945cdef
+double	specials	DICT	31	47d0f0ecc046ab0a
+double	specials	DICT_SORTED	31	a597206483f75787
 double	specials	ALP	31	2228460f9418f925

@@ -1,4 +1,10 @@
-#pragma once
+// A model's genome (feature schemes and trials) and policy (model columns and decision rule), their parsers, the
+// candidate encoders, and pick(): a page's features, trials and model inference, then the pick.
+// The loader validates the inputs and resolves the feature kernels once. Trials reuse the feature scratch's zstd
+// context. Page-local and chunk-dictionary picks share the same feature, trial, and inference steps.
+#ifndef PAGEENCODE_DETAIL_POLICY_HPP
+#define PAGEENCODE_DETAIL_POLICY_HPP
+#include "model_zstd.hpp"
 #include "common.hpp"
 #include "codec/alp.hpp"
 #include "codec/bss.hpp"
@@ -111,6 +117,10 @@ struct Codecs {
   codec::DictScratch<uint32_t> d32; codec::DictScratch<uint64_t> d64; codec::AlpScratch alp;
   const uint8_t* dict_of = nullptr;   // the page whose dictionary the scratch holds (a DICT or DICT_SORTED encode of it)
   void next_item() { dict_of = nullptr; }
+  // append mode (encode_chunk): the page whose chunk lookups c32 / c64 hold, with d32 / d64 as dict_build left them
+  codec::ChunkScratch<uint32_t> c32; codec::ChunkScratch<uint64_t> c64;
+  const uint8_t* chunk_of = nullptr;
+  void next_chunk_item() { next_item(); chunk_of = nullptr; }
   // returns false for PLAIN (a reference to the values: nothing to do)
   bool encode(int type, Encoding e, const uint8_t* src, size_t n, Encoded& out) {
     const bool f64 = type == 2, i32 = type == 0; const size_t w = i32 ? 4 : 8;
@@ -130,9 +140,32 @@ struct Codecs {
         break;
       }
       case Encoding::Alp: codec::alp_encode((const double*)src, n, alp, out.data); break;
+      case Encoding::Model: fail("unexpected routing result during encoding");
     }
     if (e != Encoding::Dictionary && e != Encoding::DictionarySorted) out.dict.clear();
     return true;
+  }
+  // Append mode: DICT and DICT_SORTED against a column chunk's dictionary of `before` entries (m32 / m64, the type's
+  // lookup map; codec::dict_chunk_finish): out.data holds the page's chunk ids, out.dict only the new entries. One build
+  // and lookup per page serves both orders. Other encodings as encode().
+  bool encode_chunk(int type, Encoding e, const uint8_t* src, size_t n, const codec::IdMap<uint32_t>& m32,
+                    const codec::IdMap<uint64_t>& m64, size_t before, Encoded& out) {
+    if (e != Encoding::Dictionary && e != Encoding::DictionarySorted) return encode(type, e, src, n, out);
+    const bool sorted = e == Encoding::DictionarySorted;
+    if (type == 0) chunk_dict<uint32_t>(src, n, sorted, false, m32, before, d32, c32, out);
+    else chunk_dict<uint64_t>(src, n, sorted, type == 2, m64, before, d64, c64, out);
+    return true;
+  }
+  template <class U>
+  void chunk_dict(const uint8_t* src, size_t n, bool sorted, bool is_float, const codec::IdMap<U>& map, size_t before,
+                  codec::DictScratch<U>& d, codec::ChunkScratch<U>& c, Encoded& out) {
+    // d is still as dict_build left it unless a page-local DICT_SORTED sorted it since
+    if (chunk_of != src || d.sorted) {
+      codec::dict_build<U>((const U*)src, n, d);
+      codec::dict_lookup(d, map, c);
+      chunk_of = src;
+    }
+    codec::dict_chunk_finish(n, sorted, is_float, before, d, c, out.data, out.dict);
   }
 };
 
@@ -148,7 +181,7 @@ inline void page_meta(size_t values, size_t rows, size_t nulls, int logical, int
 struct State {
   Codecs cd; Bytes zout; Encoded enc[NCAND]; float out[feat::NOUT], meta[NMETA];
   size_t esz[NCAND] = {}, edict[NCAND] = {}, tsz[NCAND] = {};   // this page's ENC encoded and dictionary bytes, TRIAL stored bytes
-  std::vector<float> x; std::vector<uint8_t> bins; double P[16]; float acc[16];
+  std::vector<float> x; std::vector<uint8_t> bins; double P[16], cost[NCAND]; float acc[16];   // cost: per action
 #if PAGEENCODE_BIG_ENDIAN
   Bytes le;   // the page's values little-endian, as a candidate not coded is stored (PLAIN)
 #endif
@@ -156,43 +189,44 @@ struct State {
 };
 
 // ------------------------------------------------------------------ one page
-// src: the page's n non-null values (aligned for the type); rows, nulls, logical, tz: the page's metadata. Runs the
-// genome's features and trials and the model, and returns the candidate picked (an index in the type's list). done:
-// the candidates the trials encoded (in w.enc), so the pick's encode can be skipped.
-inline int pick(const Plan& M, State& w, const uint8_t* src, size_t n, size_t rows, size_t nulls, int logical, int tz, unsigned& done) {
-  using U64 = uint64_t; using U32 = uint32_t;
-  const Genome& G = M.G; const Policy& pol = M.pol;
-  const int phys = M.type; const bool isf = phys == 2; const size_t W = phys == 0 ? 4 : 8;
-  if (w.x.size() < size_t(pol.ncol)) w.x.resize(size_t(pol.ncol));
+// pick() runs a page's features, trials and model in steps that pick_append() shares.
+
+// The start of a page: scratch sized for the model, and no codec state carried over from another page.
+PAGEENCODE_INLINE void begin(const Plan& M, State& w) {
+  if (w.x.size() < size_t(M.pol.ncol)) w.x.resize(size_t(M.pol.ncol));
   if (w.bins.size() < size_t(M.maxF) + 1) w.bins.resize(size_t(M.maxF) + 1);
-  w.cd.next_item();   // no codec state carries over from another page
-  // features, into a buffer reset for every page (a scheme writes only the features defined at its sample size)
-  float* out = w.out;
-  std::fill(out, out + feat::NOUT, feat::NA);
-  for (int k = 0; k < 3; k++) {
-    const auto& sc = G.sc[k];
-    if (!sc.mask) continue;
-    if (phys == 0) { w.m32[k].take((const U32*)src, n, sc.S, sc.L); M.k32[k](w.m32[k].x, w.m32[k].n, false, sc.K, G.lagv, G.lagd, G.plevel, w.s32, out, sc.mask); }
-    else { w.m64[k].take((const U64*)src, n, sc.S, sc.L); M.k64[k](w.m64[k].x, w.m64[k].n, isf, sc.K, G.lagv, G.lagd, G.plevel, w.s64, out, sc.mask); }
-  }
-  // full-page trial encodes and compressions; their sizes are model inputs
+  w.cd.next_item();
+}
+// Scheme k's features on its sample of the page, for the features in mask, into w.out.
+PAGEENCODE_INLINE void scheme(const Plan& M, State& w, int k, const uint8_t* src, size_t n, uint64_t mask) {
+  using U64 = uint64_t; using U32 = uint32_t;
+  const Genome& G = M.G; const auto& sc = G.sc[k];
+  if (M.type == 0) { w.m32[k].take((const U32*)src, n, sc.S, sc.L); M.k32[k](w.m32[k].x, w.m32[k].n, false, sc.K, G.lagv, G.lagd, G.plevel, w.s32, w.out, mask); }
+  else { w.m64[k].take((const U64*)src, n, sc.S, sc.L); M.k64[k](w.m64[k].x, w.m64[k].n, M.type == 2, sc.K, G.lagv, G.lagd, G.plevel, w.s64, w.out, mask); }
+}
+// The genome's full-page trial encodes and compressions, whose sizes are model inputs (w.esz, w.edict, w.tsz).
+// encode(e, c): candidate c (encoding e) into w.enc[c], false for PLAIN (nothing to encode). Returns the candidates
+// encoded, so the pick's encode can be skipped.
+template <class Encode>
+PAGEENCODE_INLINE unsigned trials(const Plan& M, State& w, const uint8_t* src, size_t n, Encode&& encode) {
+  const Genome& G = M.G; const int phys = M.type; const size_t W = phys == 0 ? 4 : 8;
   ZSTD_CCtx* z = phys == 0 ? w.s32.cctx.get() : w.s64.cctx.get();
   auto zsize = [&](const uint8_t* p, size_t len) -> size_t {   // an empty input also gets a valid pointer
     static const uint8_t empty = 0; w.zout.resize(ZSTD_compressBound(len));
     return zcheck(ZSTD_compressCCtx(z, w.zout.data(), w.zout.size(), len ? p : &empty, len, G.triallevel)); };
-  done = 0;
+  unsigned done = 0;
 #if PAGEENCODE_BIG_ENDIAN
   bool le_done = false;
 #endif
   for (int c = 0; c < NCAND; c++) if ((G.encmask | G.trialmask) >> c & 1) {
     Encoded* enc = w.enc; const Encoding e = candidate(phys, c);
-    const bool coded = w.cd.encode(phys, e, src, n, enc[c]); if (coded) done |= 1u << c;
+    const bool coded = encode(e, c); if (coded) done |= 1u << c;
     w.esz[c] = coded ? enc[c].data.size() + enc[c].dict.size() : n * W; w.edict[c] = coded ? enc[c].dict.size() : 0;
     if (G.trialmask >> c & 1) {
 #if PAGEENCODE_BIG_ENDIAN
       if (!coded && !le_done) {
         w.le.resize(n * W); le_done = true;
-        if (W == 4) copy_to_le(w.le.data(), (const U32*)src, n); else copy_to_le(w.le.data(), (const U64*)src, n);
+        if (W == 4) copy_to_le(w.le.data(), (const uint32_t*)src, n); else copy_to_le(w.le.data(), (const uint64_t*)src, n);
       }
       w.tsz[c] = coded ? zsize(enc[c].data.data(), enc[c].data.size()) : zsize(w.le.data(), n * W);
 #else
@@ -201,9 +235,15 @@ inline int pick(const Plan& M, State& w, const uint8_t* src, size_t n, size_t ro
       if (e == Encoding::Dictionary || e == Encoding::DictionarySorted) w.tsz[c] += zsize(enc[c].dict.data(), enc[c].dict.size());   // also an empty one
     }
   }
+  return done;
+}
+// The model input (metadata, ENC and TRIAL sizes, feature slots), the trees, and each action's cost in w.cost:
+// time + alpha x bytes from the predicted log2 time and size (target 0), or the predicted score (target 1).
+PAGEENCODE_INLINE void infer(const Plan& M, State& w, size_t n, size_t rows, size_t nulls, int logical, int tz) {
+  const Policy& pol = M.pol; const size_t W = M.type == 0 ? 4 : 8;
   // the model input: metadata (derived from the page), ENC and TRIAL sizes (log2 per raw byte),
   // feature slots
-  float* meta = w.meta; float* x = w.x.data(); float* acc = w.acc; double* P = w.P;
+  const float* out = w.out; float* meta = w.meta; float* x = w.x.data(); float* acc = w.acc; double* P = w.P;
   const size_t* esz = w.esz; const size_t* edict = w.edict; const size_t* tsz = w.tsz;
   page_meta(n, rows, nulls, logical, tz, meta);
   const double raw = std::max<double>((double)(n * W), 1), nv = std::max<double>((double)n, 1);
@@ -233,14 +273,70 @@ inline int pick(const Plan& M, State& w, const uint8_t* src, size_t n, size_t ro
     for (int k = 0; k < gr.K; k++) P[o + k] = (double)acc[k] * pol.sd[size_t(o + k)] + pol.mu[size_t(o + k)];
     o += gr.K;
   }
-  int best = 0; double bv = 0;
+  for (int a = 0; a < A; a++) w.cost[a] = pol.target ? P[a] : std::exp2(P[A + a]) * nv + pol.alpha * std::exp2(P[a]) * raw;
+}
+// The candidate of the action of least cost (the first on a tie). dict false: no dictionary encoding (PLAIN when the
+// model has no other action).
+inline int choose(const Plan& M, const State& w, bool dict) {
+  const Policy& pol = M.pol; const int A = (int)pol.act.size();
+  int best = -1; double bv = 0;
   for (int a = 0; a < A; a++) {
-    const double v = pol.target ? P[a] : std::exp2(P[A + a]) * nv + pol.alpha * std::exp2(P[a]) * raw;
-    if (a == 0 || v < bv) { bv = v; best = a; }
+    if (!dict) { const Encoding e = candidate(M.type, pol.act[size_t(a)]); if (e == Encoding::Dictionary || e == Encoding::DictionarySorted) continue; }
+    if (best < 0 || w.cost[a] < bv) { bv = w.cost[a]; best = a; }
   }
-  return pol.act[size_t(best)];
+  return best < 0 ? 0 : pol.act[size_t(best)];
+}
+
+// src: the page's n non-null values (aligned for the type); rows, nulls, logical, tz: the page's metadata. Runs the
+// genome's features and trials and the model, and returns the candidate picked (an index in the type's list). done:
+// the candidates the trials encoded (in w.enc), so the pick's encode can be skipped.
+inline int pick(const Plan& M, State& w, const uint8_t* src, size_t n, size_t rows, size_t nulls, int logical, int tz, unsigned& done) {
+  begin(M, w);
+  // features, into a buffer reset for every page (a scheme writes only the features defined at its sample size)
+  std::fill(w.out, w.out + feat::NOUT, feat::NA);
+  for (int k = 0; k < 3; k++) if (M.G.sc[k].mask) scheme(M, w, k, src, n, M.G.sc[k].mask);
+  done = trials(M, w, src, n, [&](Encoding e, int c) { return w.cd.encode(M.type, e, src, n, w.enc[c]); });
+  infer(M, w, n, rows, nulls, logical, tz);
+  return choose(M, w, true);
+}
+
+// ------------------------------------------------------------------ one page of a column chunk (append mode)
+// A column chunk's dictionary as pick_append() reads it: the lookup map (value -> id) of its `size` entries, for the
+// page's type (docs/API.md, "Chunk dictionaries").
+struct ChunkRef {
+  const codec::IdMap<uint32_t>& m32; const codec::IdMap<uint64_t>& m64; size_t size;
+};
+// The two dictionary features of scheme k against the chunk's dictionary (feat::vdict_chunk, feat::dict_probe_chunk),
+// over the page-local ones, right after the scheme (its value table is still in s.vt).
+template <class U>
+PAGEENCODE_INLINE void chunk_features(const Plan& M, int k, const feat::Sample<U>& sm, feat::Scratch<U>& s, const codec::IdMap<U>& map,
+                                      size_t before, float* out) {
+  const auto& sc = M.G.sc[k];
+  if (!sm.n) return;   // as scheme_body: no features
+  if (sc.mask >> feat::VDICT & 1) out[feat::slot_offset(feat::VDICT)] = feat::vdict_chunk(s, sm.x, sm.n, sc.K, map, before);
+  if (sc.mask >> feat::PRB_DICT & 1) feat::dict_probe_chunk(s, sm.x, sm.n, M.G.plevel, out + feat::slot_offset(feat::PRB_DICT), map, before);
+}
+// pick() for a page of a column chunk whose dictionary ch is not empty. The inputs that depend on the dictionary are
+// the page's against ch: PRB_DICT and VDICT (chunk_features; the kernel skips the page-local DICT probe), and the DICT
+// and DICT_SORTED trials, which encode chunk ids and only the new entries (Codecs::encode_chunk). The rest as pick().
+inline int pick_append(const Plan& M, State& w, const uint8_t* src, size_t n, size_t rows, size_t nulls, int logical, int tz,
+                       const ChunkRef& ch, unsigned& done) {
+  begin(M, w); w.cd.next_chunk_item();
+  std::fill(w.out, w.out + feat::NOUT, feat::NA);
+  for (int k = 0; k < 3; k++) {
+    const uint64_t mask = M.G.sc[k].mask;
+    if (!mask) continue;
+    scheme(M, w, k, src, n, mask & ~feat::B(feat::PRB_DICT));
+    if (M.type == 0) chunk_features(M, k, w.m32[k], w.s32, ch.m32, ch.size, w.out);
+    else chunk_features(M, k, w.m64[k], w.s64, ch.m64, ch.size, w.out);
+  }
+  done = trials(M, w, src, n, [&](Encoding e, int c) { return w.cd.encode_chunk(M.type, e, src, n, ch.m32, ch.m64, ch.size, w.enc[c]); });
+  infer(M, w, n, rows, nulls, logical, tz);
+  return choose(M, w, true);
 }
 
 }  // namespace policy
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_POLICY_HPP

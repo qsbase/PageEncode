@@ -1,6 +1,6 @@
 // Encoding with real models on arbitrary values: features, trials and trees on any data. Models: the files listed in
 // PAGEENCODE_FUZZ_MODELS (colon-separated), loaded once. The pick's encoding must decode back to the values.
-//   u8 model index, u8 flags (bit 0: ~1/8 of rows null, from the input), then the values (whole values only)
+//   u8 model index, u8 flags (bit 0: insert nulls, bits 1-3: logical type, bit 4: UTC), then the values (whole values only)
 #include "input.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +18,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   fuzz::In in{data, size};
   const Model& m = models[in.take(1) % models.size()]; const unsigned flags = unsigned(in.take(1));
   Page p; p.type = m.type(); const size_t w = value_width(p.type);
+  p.logical = LogicalType(((flags >> 1) & 7) % 6);
+  p.utc = (flags & 16) != 0;
   const size_t n = in.n / w; const auto vals = in.bytes(n * w);
   std::vector<uint8_t> bm;
   if (flags & 1) {   // a null after every value whose low byte is 0 mod 8
@@ -33,5 +35,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   auto out = fuzz::exact(vals.size()), validity = fuzz::exact(Decoder::validity_bytes(p.n_rows));
   Decoder().decode(r, out.data(), validity.data());
   if (out != vals) std::abort();
+  for (size_t i = 0; i < p.n_rows; ++i) {
+    const bool expected = bm.empty() || ((bm[i / 8] >> (i % 8)) & 1);
+    if (((validity[i / 8] >> (i % 8)) & 1) != expected) std::abort();
+  }
   return 0;
 }

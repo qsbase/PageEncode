@@ -1,4 +1,6 @@
-#pragma once
+// DELTA_BINARY_PACKED. The writer uses 128-value blocks of four 32-value miniblocks.
+#ifndef PAGEENCODE_DETAIL_CODEC_DBP_HPP
+#define PAGEENCODE_DETAIL_CODEC_DBP_HPP
 #include "../common.hpp"
 #include "bitpack.hpp"
 
@@ -135,44 +137,62 @@ PAGEENCODE_INLINE U dbp_sums(const U* buf, U mn, U running, T* out) {
 #endif
 }
 
+// Keep the common 32-value miniblock a single unpack and prefix sum.
+template <class T, bool A, bool Standard>
+PAGEENCODE_INLINE void dbp_decode_blocks(const uint8_t* p, const uint8_t* end, size_t n, T* out,
+                                         size_t nmini, size_t per_mini) {
+    using U = std::make_unsigned_t<T>;
+    U running = U(out[0]);
+    U buf[32];
+    const auto& unpack = unpack_table_for<U, A>();
+    size_t i = 1;
+    while (i < n) {
+        const U mn = U(T(unzig(get_var(p, end))));
+        if (size_t(end - p) < nmini) fail("truncated DBP block");
+        const uint8_t* widths = p;
+        p += nmini;
+        for (size_t m = 0; m < nmini && i < n; ++m) {
+            const auto width = widths[m];
+            const uint64_t bytes = uint64_t(per_mini / 8) * width;
+            if (width > sizeof(U) * 8 || bytes > size_t(end - p)) fail("bad DBP miniblock");
+            const uint8_t* next = p + size_t(bytes);
+            if constexpr (!Standard) {
+                size_t remaining = std::min(per_mini, n - i);
+                while (remaining > 32) {
+                    p = unpack[width](p, buf);
+                    running = dbp_sums(buf, mn, running, out + i);
+                    i += 32;
+                    remaining -= 32;
+                }
+            }
+            p = unpack[width](p, buf);
+            const size_t take = std::min<size_t>(32, n - i);
+            if (take == 32) running = dbp_sums(buf, mn, running, out + i);
+            else for (size_t k = 0; k < take; ++k) {
+                running = U(running + mn + buf[k]);
+                out[i + k] = T(running);
+            }
+            i += take;
+            if constexpr (!Standard) p = next;  // skip padding in the last used miniblock
+        }
+    }
+    if (p != end) fail("trailing DBP bytes");
+}
+
 template <class T, bool A>
 PAGEENCODE_INLINE void dbp_decode_body(const uint8_t* p, size_t size, size_t n, T* out) {
-    using U = std::make_unsigned_t<T>;
     const uint8_t* end = p + size;
     const uint64_t block = get_var(p, end), minis = get_var(p, end), total = get_var(p, end);
     const int64_t first = unzig(get_var(p, end));
-    if (block != 128 || minis != 4 || total != n) fail("unexpected DBP header");
+    if (!block || block > UINT32_MAX || block % 128 || !minis || block % minis || (block / minis) % 32 || total != n)
+        fail("unexpected DBP header");
     if (!n) {
         if (p != end) fail("trailing DBP bytes");
         return;
     }
     out[0] = T(first);
-    U running = U(T(first));
-    size_t i = 1;
-    U buf[32];
-    const auto& unpack = unpack_table_for<U, A>();
-    while (i < n) {
-        const U mn = U(T(unzig(get_var(p, end))));
-        if (end - p < 4) fail("truncated DBP block");
-        const uint8_t* widths = p;
-        p += 4;
-        for (size_t m = 0; m < 4 && i < n; ++m) {   // widths of miniblocks past n are not read (they may be anything)
-            if (widths[m] > sizeof(U) * 8 || size_t(end - p) < 4 * size_t(widths[m])) fail("bad DBP miniblock");
-            p = unpack[widths[m]](p, buf);
-            const size_t take = std::min<size_t>(32, n - i);
-            if (take == 32) {   // a whole miniblock
-                running = dbp_sums(buf, mn, running, out + i);
-                i += 32;
-                continue;
-            }
-            for (size_t k = 0; k < take; ++k) {
-                running = U(running + mn + buf[k]);
-                out[i + k] = T(running);
-            }
-            i += take;
-        }
-    }
-    if (p != end) fail("trailing DBP bytes");
+    if (block == 128 && minis == 4) dbp_decode_blocks<T, A, true>(p, end, n, out, 4, 32);
+    else dbp_decode_blocks<T, A, false>(p, end, n, out, size_t(minis), size_t(block / minis));
 }
 
 template <class T>
@@ -197,3 +217,5 @@ void dbp_decode(const uint8_t* p, size_t size, size_t n, T* out) {
 }  // namespace codec
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_CODEC_DBP_HPP

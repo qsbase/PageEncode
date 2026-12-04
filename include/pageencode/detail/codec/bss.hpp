@@ -1,4 +1,6 @@
-#pragma once
+// BYTE_STREAM_SPLIT encode and decode, with the AVX2 wide kernels and the alignment peel.
+#ifndef PAGEENCODE_DETAIL_CODEC_BSS_HPP
+#define PAGEENCODE_DETAIL_CODEC_BSS_HPP
 #include "../common.hpp"
 
 namespace pageencode {
@@ -29,6 +31,8 @@ typedef uint8_t bv32 __attribute__((vector_size(32)));
 #endif
 
 #ifdef PAGEENCODE_SHUFFLE
+// Everything below that runs over the registers of one step, or over the stages, is straight-line code (unrolled<N>
+// or a template recursion). This lets the compiler keep the temporaries in registers at -O2.
 
 // The low and the high byte interleave of a and b (by reference: see the note on 32-byte vectors above).
 template <class V>
@@ -57,19 +61,20 @@ PAGEENCODE_INLINE V* bss_stages(V* r, V* t) {
 }
 #endif
 
-#ifndef PAGEENCODE_BSS_PEEL
-#define PAGEENCODE_BSS_PEEL 0
-#endif
+// The AVX2 encode writes W streams in lockstep, n bytes apart. A scalar prefix aligns stream zero's first
+// 32-byte store and avoids split cache-line stores in all streams when n is a multiple of 32.
 
-template <int W, bool Wide>
+// Rev: stream k at position W - 1 - k instead of k (a big-endian host's little-endian streams; see
+// byte_stream_split.hpp). The same code with Rev false.
+template <int W, bool Wide, bool Rev = false>
 PAGEENCODE_INLINE void bss_encode_w(const uint8_t* src, size_t n, uint8_t* out) {
+    constexpr auto at = [](size_t k) constexpr { return Rev ? size_t(W) - 1 - k : k; };   // stream k's position
     size_t i = 0;
 #ifdef PAGEENCODE_BSS_WIDE
     if constexpr (Wide) {
-#if PAGEENCODE_BSS_PEEL
+        // the peel: one value at a time up to stream 0's 32-byte boundary
         for (const size_t h = std::min(n, size_t((32 - reinterpret_cast<uintptr_t>(out) % 32) % 32)); i < h; ++i)
-            for (int k = 0; k < W; ++k) out[size_t(k) * n + i] = src[i * W + k];
-#endif
+            for (int k = 0; k < W; ++k) out[at(size_t(k)) * n + i] = src[i * W + k];
         for (; i + 32 <= n; i += 32) {
             bv32 r[W], t[W];
             unrolled<W>([&](size_t j) __attribute__((always_inline)) {
@@ -77,7 +82,7 @@ PAGEENCODE_INLINE void bss_encode_w(const uint8_t* src, size_t n, uint8_t* out) 
                 std::memcpy(reinterpret_cast<uint8_t*>(&r[j]) + 16, src + (i + 16) * W + 16 * j, 16);
             });
             const bv32* q = bss_stages<W, 4, bv32>(r, t);
-            unrolled<W>([&](size_t k) __attribute__((always_inline)) { std::memcpy(out + k * n + i, &q[k], 32); });
+            unrolled<W>([&](size_t k) __attribute__((always_inline)) { std::memcpy(out + at(k) * n + i, &q[k], 32); });
         }
     }
 #endif
@@ -86,11 +91,11 @@ PAGEENCODE_INLINE void bss_encode_w(const uint8_t* src, size_t n, uint8_t* out) 
         bv16 r[W], t[W];
         unrolled<W>([&](size_t j) __attribute__((always_inline)) { std::memcpy(&r[j], src + i * W + 16 * j, 16); });
         const bv16* q = bss_stages<W, 4, bv16>(r, t);
-        unrolled<W>([&](size_t k) __attribute__((always_inline)) { std::memcpy(out + k * n + i, &q[k], 16); });
+        unrolled<W>([&](size_t k) __attribute__((always_inline)) { std::memcpy(out + at(k) * n + i, &q[k], 16); });
     }
 #endif
     for (; i < n; ++i)
-        for (int k = 0; k < W; ++k) out[size_t(k) * n + i] = src[i * W + k];
+        for (int k = 0; k < W; ++k) out[at(size_t(k)) * n + i] = src[i * W + k];
 }
 #ifdef PAGEENCODE_BSS_WIDE
 // 8-byte decode for the AVX2 copy, 32 values per step: byte, then 16-bit interleaves of register pairs, a 64-bit
@@ -138,14 +143,15 @@ PAGEENCODE_INLINE void bss_decode4_wide(const uint8_t* const sp[4], size_t i, ui
 }
 #endif
 
-// W is 4 or 8 (2 and 3 interleave stages).
-template <int W, bool Wide>
+// W is 4 or 8 (2 and 3 interleave stages). Rev: stream k read from position W - 1 - k.
+template <int W, bool Wide, bool Rev = false>
 PAGEENCODE_INLINE void bss_decode_w(const uint8_t* in, size_t n, uint8_t* out) {
     constexpr int stages = W == 4 ? 2 : 3;
+    constexpr auto at = [](size_t k) constexpr { return Rev ? size_t(W) - 1 - k : k; };
     size_t i = 0;
 #ifdef PAGEENCODE_SHUFFLE
     const uint8_t* sp[W];   // stream pointers, computed once
-    unrolled<W>([&](size_t k) __attribute__((always_inline)) { sp[k] = in + k * n; });
+    unrolled<W>([&](size_t k) __attribute__((always_inline)) { sp[k] = in + at(k) * n; });
 #ifdef PAGEENCODE_BSS_WIDE
     if constexpr (Wide && W == 8)
         for (; i + 32 <= n; i += 32) bss_decode8_wide(sp, i, out + i * W);
@@ -160,29 +166,34 @@ PAGEENCODE_INLINE void bss_decode_w(const uint8_t* in, size_t n, uint8_t* out) {
     }
 #endif
     for (; i < n; ++i)
-        for (int k = 0; k < W; ++k) out[i * W + k] = in[size_t(k) * n + i];
+        for (int k = 0; k < W; ++k) out[i * W + k] = in[at(size_t(k)) * n + i];
 }
-template <bool Wide>
+// any width w (vector kernels for 4 and 8); Rev: stream k at position w - 1 - k
+template <bool Wide, bool Rev = false>
 PAGEENCODE_INLINE void bss_encode_body(const uint8_t* src, size_t n, size_t w, uint8_t* out) {
-    if (w == 4) bss_encode_w<4, Wide>(src, n, out);
-    else if (w == 8) bss_encode_w<8, Wide>(src, n, out);
+    if (w == 4) bss_encode_w<4, Wide, Rev>(src, n, out);
+    else if (w == 8) bss_encode_w<8, Wide, Rev>(src, n, out);
     else
         for (size_t i = 0; i < n; ++i)
-            for (size_t k = 0; k < w; ++k) out[k * n + i] = src[i * w + k];
+            for (size_t k = 0; k < w; ++k) out[(Rev ? w - 1 - k : k) * n + i] = src[i * w + k];
 }
-template <bool Wide>
+template <bool Wide, bool Rev = false>
 PAGEENCODE_INLINE void bss_decode_body(const uint8_t* in, size_t n, size_t w, uint8_t* out) {
-    if (w == 4) bss_decode_w<4, Wide>(in, n, out);
-    else if (w == 8) bss_decode_w<8, Wide>(in, n, out);
+    if (w == 4) bss_decode_w<4, Wide, Rev>(in, n, out);
+    else if (w == 8) bss_decode_w<8, Wide, Rev>(in, n, out);
     else
         for (size_t i = 0; i < n; ++i)
-            for (size_t k = 0; k < w; ++k) out[i * w + k] = in[k * n + i];
+            for (size_t k = 0; k < w; ++k) out[i * w + k] = in[(Rev ? w - 1 - k : k) * n + i];
 }
-inline void bss_encode_plain(const uint8_t* src, size_t n, size_t w, uint8_t* out) { bss_encode_body<false>(src, n, w, out); }
-inline void bss_decode_plain(const uint8_t* in, size_t n, size_t w, uint8_t* out) { bss_decode_body<false>(in, n, w, out); }
+template <bool Rev = false>
+inline void bss_encode_plain(const uint8_t* src, size_t n, size_t w, uint8_t* out) { bss_encode_body<false, Rev>(src, n, w, out); }
+template <bool Rev = false>
+inline void bss_decode_plain(const uint8_t* in, size_t n, size_t w, uint8_t* out) { bss_decode_body<false, Rev>(in, n, w, out); }
 #if PAGEENCODE_X86_DISPATCH
-PAGEENCODE_AVX2 inline void bss_encode_avx2(const uint8_t* src, size_t n, size_t w, uint8_t* out) { bss_encode_body<true>(src, n, w, out); }
-PAGEENCODE_AVX2 inline void bss_decode_avx2(const uint8_t* in, size_t n, size_t w, uint8_t* out) { bss_decode_body<true>(in, n, w, out); }
+template <bool Rev = false>
+PAGEENCODE_AVX2 inline void bss_encode_avx2(const uint8_t* src, size_t n, size_t w, uint8_t* out) { bss_encode_body<true, Rev>(src, n, w, out); }
+template <bool Rev = false>
+PAGEENCODE_AVX2 inline void bss_decode_avx2(const uint8_t* in, size_t n, size_t w, uint8_t* out) { bss_decode_body<true, Rev>(in, n, w, out); }
 #endif
 
 inline void bss_encode(const uint8_t* src, size_t n, size_t w, Bytes& out) {
@@ -217,3 +228,5 @@ inline void bss_decode(const uint8_t* in, size_t size, size_t n, size_t w, uint8
 }  // namespace codec
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_CODEC_BSS_HPP

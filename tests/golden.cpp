@@ -1,3 +1,4 @@
+// Check encoded bytes against tests/golden.tsv for every group of types, distributions, and encodings.
 #include "golden.hpp"
 #include <cstdio>
 #include <fstream>

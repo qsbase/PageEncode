@@ -1,5 +1,6 @@
 // Synthetic test pages: value distributions, sizes, null patterns. Deterministic (seeded).
-#pragma once
+#ifndef PAGEENCODE_TESTS_GEN_HPP
+#define PAGEENCODE_TESTS_GEN_HPP
 #include <pageencode/pageencode.hpp>
 #include <cmath>
 #include <cstdint>
@@ -108,3 +109,5 @@ inline TestPage page(PhysicalType t, int d, size_t n_rows, int nulls, bool misal
 }
 
 }  // namespace gen
+
+#endif  // PAGEENCODE_TESTS_GEN_HPP

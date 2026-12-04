@@ -1,8 +1,20 @@
-#pragma once
+// The feature library: a page's features, computed on samples of it. A genome assigns each feature to one of up to
+// three schemes (a sample: size, layout, distinct cap); each feature is off or assigned to one scheme. Within a
+// scheme each family the mask needs runs as its own tight pass (byte histograms, delta stream and its histograms, value
+// table, delta table, ...), then each feature is finished from it. The mask is checked at run time, once per family;
+// the value- and delta-table passes, the hot ones, come in versions without the counters a mask does not need, and
+// resolve() picks those versions (and the AVX2 or plain kernel) once, when a model is loaded.
+//
+// Values are the page's non-null values: uint32 (int32) or uint64 (int64, float64 bit patterns).
+// DICT probes use the codec's rounded ID widths. In append mode the dictionary features use the chunk dictionary.
+#ifndef PAGEENCODE_DETAIL_FEATURES_HPP
+#define PAGEENCODE_DETAIL_FEATURES_HPP
+#include "model_zstd.hpp"
 #include "common.hpp"
 #include "codec/bss.hpp"
 #include "codec/dbp.hpp"
 #include "codec/dict.hpp"
+#include "codec/rle_bit_packed.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -69,14 +81,9 @@ inline uint64_t zigzag(int64_t d) { return ((uint64_t)d << 1) ^ (uint64_t)(d >> 
 
 // Hash table key -> (count, last position), reused across pages; a generation stamp marks live slots, so it is
 // never cleared. Capacity: power of two >= 2 * min(cap, n). Layout (PAGEENCODE_FEAT_TABLE; outputs identical in all three):
-//   2  (default) separate arrays in one block, each start offset by 5 cache lines. Separately allocated, the four
-//      equal-size power-of-two arrays can share cache sets slot for slot: macOS aligns large blocks to big powers of
-//      two (all four at the same offset mod 1 MiB), so key/cnt/last/stamp of one slot fought for the same ways. On the
-//      M4 (Mac kit pass 2) the value- and delta-table families ran 1.6-1.7x faster staggered (int32; int64 1.1-1.2x);
-//      on x86 0.89-1.00 of the time.
+//   2  (default) separate arrays in one block, with starts staggered by five cache lines to reduce cache set conflicts.
 //   0  separate arrays, allocated apart
-//   1  one packed entry per slot (as fast as 2 on int32, 5% slower overall on int64: the finishing scan reads only
-//      stamp and count)
+//   1  one packed entry per slot. The finishing scan reads only stamp and count.
 #ifndef PAGEENCODE_FEAT_TABLE
 #define PAGEENCODE_FEAT_TABLE 2
 #endif
@@ -156,7 +163,7 @@ struct Scratch {
   std::vector<U> delta;
   std::vector<uint8_t> tr;
   CCtxPtr cctx = make_cctx(); std::vector<uint8_t> zbuf;
-  Bytes enc, enc2; std::vector<uint32_t> idx; std::vector<U> dvals; Table<U> pt;   // probe encodings
+  Bytes enc, enc2; std::vector<uint32_t> idx, remap; std::vector<U> dvals; Table<U> pt;   // probe encodings (remap: append mode)
 #if PAGEENCODE_BIG_ENDIAN
   std::vector<uint8_t> le, le_dvals;   // the sample's and the probe dictionary's bytes, little-endian as stored
 #endif
@@ -228,8 +235,10 @@ inline void probe(Scratch<U>& s, const uint8_t* src, size_t len, size_t rawlen, 
   o[2] = (float)std::log2(std::max<double>((double)(s2 - s1), 0.5) / (rawlen - half));
 }
 
+// The DICT probe in two steps: the sample's dictionary (s.dvals, first occurrence) and ids (s.idx); then the ids at
+// width w and the dictionary's first ndv entries, compressed.
 template <class U>
-PAGEENCODE_INLINE void dict_probe(Scratch<U>& s, const U* x, size_t n, int level, float* o) {
+PAGEENCODE_INLINE void dict_probe_build(Scratch<U>& s, const U* x, size_t n) {
   s.idx.resize(n); s.dvals.clear(); s.pt.reset(n);
   for (size_t i = 0; i < n; i++) {
     if (i && x[i] == x[i - 1]) { s.idx[i] = s.idx[i - 1]; continue; }
@@ -237,8 +246,10 @@ PAGEENCODE_INLINE void dict_probe(Scratch<U>& s, const U* x, size_t n, int level
     if (fresh) { s.pt.last(k) = (uint32_t)s.dvals.size(); s.dvals.push_back(x[i]); }
     s.idx[i] = s.pt.last(k);
   }
-  size_t ndv = s.dvals.size(); int w = ndv > 1 ? bits64(ndv - 1) : 0;
-  s.enc.clear(); s.enc.push_back((uint8_t)w); codec::hybrid_encode(s.idx.data(), n, w, s.enc);   // the codec's DICT index stream
+}
+template <class U>
+PAGEENCODE_INLINE void dict_probe_emit(Scratch<U>& s, size_t n, int w, size_t ndv, int level, float* o) {
+  s.enc.clear(); s.enc.push_back((uint8_t)w); codec::rle_bit_packed_encode(s.idx.data(), n, w, s.enc);   // the codec's DICT index stream
   // indices streamed with the halfway flush; the dictionary compressed on its own
   size_t raw = n * sizeof(U), s1, s2; double half = raw / 2.0;
   zstream(s, s.enc.data(), s.enc.size(), level, &s1, &s2);
@@ -255,6 +266,53 @@ PAGEENCODE_INLINE void dict_probe(Scratch<U>& s, const U* x, size_t n, int level
   o[1] = (float)std::log2((double)s1 / half);
   o[2] = (float)std::log2(std::max<double>((double)(s2 - s1), 0.5) / (raw - half));
   o[3] = (float)std::log2(std::max(zd, 1.0) / raw);
+}
+template <class U>
+PAGEENCODE_INLINE void dict_probe(Scratch<U>& s, const U* x, size_t n, int level, float* o) {
+  dict_probe_build(s, x, n);
+  const size_t ndv = s.dvals.size();
+  dict_probe_emit(s, n, codec::dict_id_width(ndv > 1 ? bits64(ndv - 1) : 0, false), ndv, level, o);   // DICT's id width
+}
+
+// Append mode (a page of a column chunk whose dictionary has `before` entries, looked up in `chunk`; docs/API.md,
+// "Chunk dictionaries"): the two dictionary features against it. Computed after the scheme (scheme_body leaves the
+// value table of its sample in s.vt), for that scheme's sample x of n values, n > 0.
+// PRB_DICT: the sample's values already in the dictionary keep their ids, new ones follow its entries in first
+// occurrence (DICT's order); the ids at DICT's width for the largest, and only the new entries compressed.
+template <class U>
+void dict_probe_chunk(Scratch<U>& s, const U* x, size_t n, int level, float* o, const codec::IdMap<U>& chunk, size_t before) {
+  dict_probe_build(s, x, n);
+  const size_t ndv = s.dvals.size();
+  s.remap.resize(ndv);
+  size_t k = 0; uint32_t top = 0;
+  for (size_t j = 0; j < ndv; j++) {
+    const int32_t id = chunk.find(s.dvals[j]);
+    const uint32_t c = id >= 0 ? uint32_t(id) : uint32_t(before + k);
+    if (id < 0) s.dvals[k++] = s.dvals[j];   // the new entries, in order, at the front
+    s.remap[j] = c; top = std::max(top, c);
+  }
+  for (size_t i = 0; i < n; i++) s.idx[i] = s.remap[s.idx[i]];
+  dict_probe_emit(s, n, codec::dict_id_width(bits64(top), false), k, level, o);
+}
+// VDICT: (new values x W x 8 + n x id bits) / raw bits, with ceil(log2(top + 1)) ID bits for the highest ID top.
+// Count values beyond the table's cap K per occurrence. Use a floor of one bit when the dictionary already holds
+// every value and only one ID exists.
+template <class U>
+float vdict_chunk(Scratch<U>& s, const U* x, size_t n, size_t K, const codec::IdMap<U>& chunk, size_t before) {
+  constexpr int W = sizeof(U);
+  const size_t vcap = std::min(K ? K : n, n);
+  size_t fresh = 0, tracked = 0; uint64_t top = 0;
+  if (vcap < n && s.vt.size >= vcap)   // the table filled up: some values may have gone untracked
+    for (size_t i = 0; i < n; i++) { bool f; if (s.vt.find(x[i], false, &f) == SIZE_MAX) fresh++; }
+  for (size_t i = 0; i <= s.vt.mask && tracked < s.vt.size; i++) {
+    if (s.vt.stamp(i) != s.vt.gen) continue;
+    tracked++;
+    const int32_t id = chunk.find(s.vt.key(i));
+    if (id < 0) fresh++; else top = std::max<uint64_t>(top, uint64_t(id));
+  }
+  if (fresh) top = std::max<uint64_t>(top, before + fresh - 1);
+  const double nn = (double)n, ib = top ? std::ceil(std::log2((double)top + 1)) : 0;
+  return (float)std::log2(std::max((double)fresh * W * 8 + nn * ib, 1.0) / (nn * W * 8));
 }
 
 // Number of i < n with a[i] == b[i]. GCC/Clang vector extensions: one source that compiles to SSE2 (x86-64
@@ -322,6 +380,7 @@ PAGEENCODE_INLINE void alp(const uint64_t* x, size_t n, float* o) {
   double best = 1e300, bexc = 1, bw = 64; int be = 0; uint32_t acc = 0; double mn = 1e308, mx = -1e308;
   for (int e = 0; e < 19; e++) {
     acc += cnt[e]; mn = std::min(mn, vmin[e]); mx = std::max(mx, vmax[e]);
+    // Keep the feature expression together. Fused multiply-add can change the last bit of the intermediate result.
     double w = acc ? (mx == mn ? 0 : std::ceil(std::log2((mx - mn) * P10[e] + 1))) : 64;
     double cost = w * n + 80.0 * (n - acc);
     if (cost < best) { best = cost; be = e; bexc = 1 - acc / (double)n; bw = w; }
@@ -433,6 +492,10 @@ constexpr std::array<VtFn<U>, sizeof...(C)> vt_table_impl(std::integer_sequence<
 template <class U, bool A, int... C>
 constexpr std::array<DtFn<U>, sizeof...(C)> dt_table_impl(std::integer_sequence<int, C...>) { return {{dt_entry<U, A, C>()...}}; }
 
+// ------------------------------------------------------------------ one scheme: per-family passes + finishing
+// out[slot_offset(f) + k] for every feature f in the mask rm (others untouched). K: distinct cap of the value table
+// (0: none). vt, dt: the table pass versions resolve() chose for rm. Separate passes let the kernel check each feature
+// mask once per family and vectorize the inner loops. Integer-valued sums use exact integer accumulators.
 template <class U>
 PAGEENCODE_INLINE void scheme_body(const U* x, size_t n, bool isf, size_t K, int lagv, int lagd, int level, Scratch<U>& s, float* out,
                                    uint64_t rm, VtFn<U> vt, DtFn<U> dt) {
@@ -689,3 +752,5 @@ Kernel<U> resolve(uint64_t rm) {
 }  // namespace feat
 }  // namespace detail
 }  // namespace pageencode
+
+#endif  // PAGEENCODE_DETAIL_FEATURES_HPP
