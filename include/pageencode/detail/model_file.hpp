@@ -1,7 +1,4 @@
-// The model file reader. A model file is one zstd frame; decompressed, it holds (little-endian, docs/MODEL_FORMAT.md):
-//   "PEMODEL\0"  u32 format version (1)  u32 metadata size, metadata (JSON, not parsed here)  u32 type (0 int32,
-//   1 int64, 2 double)  genome  policy  u32 trees size, trees
-// with nothing after the trees. Every field is checked before it is used; the decompressed size is capped.
+// One zstd frame containing the fixed-size v1 prefix and the trees (docs/MODEL_FORMAT.md).
 #ifndef PAGEENCODE_DETAIL_MODEL_FILE_HPP
 #define PAGEENCODE_DETAIL_MODEL_FILE_HPP
 #include "model_zstd.hpp"
@@ -14,31 +11,30 @@ namespace detail {
 namespace model_file {
 
 constexpr uint32_t version = 1;
+constexpr size_t prefix_size = 676;
 constexpr size_t max_decompressed = size_t(64) << 20;
 
 struct Contents {
-  std::string metadata;
+  int level;
   policy::Plan plan;
 };
 
 // The decompressed contents (separate so that the fuzz target reaches it directly).
 inline Contents parse_raw(const uint8_t* p, size_t n) {
-  if (!p && n) fail("model: null data");
-  Reader in{p, p + n, "model file"};
+  if (!p || n < prefix_size || n > max_decompressed) fail("model: invalid payload size");
+  Reader in{p, p + prefix_size, "model prefix"};
   if (std::memcmp(in.take(8), "PEMODEL\0", 8) != 0) fail("model: bad magic number");
   if (in.get<uint32_t>() != version) fail("model: unsupported format version");
-  const uint32_t meta = in.get<uint32_t>();
-  Contents c;
-  const uint8_t* m = in.take(meta);
-  c.metadata.assign((const char*)m, meta);
-  const uint32_t type = in.get<uint32_t>(); if (type > 2) fail("model: bad type");
-  const policy::Genome G = policy::parse_genome(in);
-  policy::Policy pol = policy::parse_policy(in, G);
-  const uint32_t tsize = in.get<uint32_t>();
-  const uint8_t* t = in.take(tsize);
-  if (in.left()) fail("model: trailing bytes");
-  auto groups = trees::parse(t, tsize, pol.ncol);
-  c.plan = policy::make_plan(int(type), G, std::move(pol), std::move(groups));
+  const uint32_t type = in.get<uint32_t>();
+  const uint32_t level = in.get<uint32_t>();
+  if (type > 2 || level < 1 || level > 22) fail("model: bad type or level");
+  const double alpha = in.get<double>();
+  const policy::Genome genome = policy::parse_genome(in);
+  policy::Policy policy = policy::parse_policy(in, genome, alpha);
+  const uint32_t tree_bytes = in.get<uint32_t>();
+  if (in.left() || tree_bytes != n - prefix_size) fail("model: wrong tree data size");
+  auto groups = trees::parse(p + prefix_size, tree_bytes, policy.ncol);
+  Contents c{int(level), policy::make_plan(int(type), genome, std::move(policy), std::move(groups))};
   return c;
 }
 

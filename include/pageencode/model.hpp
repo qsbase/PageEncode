@@ -29,8 +29,8 @@ class Model {
   PhysicalType type() const { return PhysicalType(c_->plan.type); }
   // ns per byte: the model's weight for stored bytes
   double alpha() const { return c_->plan.pol.alpha; }
-  // the file's JSON metadata, as stored
-  const std::string& metadata() const { return c_->metadata; }
+  // Page compression level for which the model was fitted.
+  int level() const { return c_->level; }
 
  private:
   friend class Encoder;

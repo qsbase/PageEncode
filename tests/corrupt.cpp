@@ -22,7 +22,45 @@ static void try_decode(EncodedPage e, std::vector<uint8_t> v, std::vector<uint8_
 
 static std::vector<uint8_t> copy(ByteView b) { return std::vector<uint8_t>(b.data, b.data + b.size); }
 
+// A one-candidate model exercises padding that a five-candidate fixture cannot cover.
+static void check_model_prefix() {
+  detail::Bytes raw(676, 0);
+  std::memcpy(raw.data(), "PEMODEL\0", 8);
+  auto u32 = [&](size_t offset, uint32_t value) { detail::store_le(raw.data() + offset, value); };
+  u32(8, 1); u32(16, 7);
+  detail::store_le(raw.data() + 20, 2.5);   // alpha
+  u32(88, 1); u32(92, 1); u32(96, 1);    // lags, probe level
+  u32(112, 1); u32(124, 1); u32(148, 1);  // one combined output, one candidate, one input
+  detail::store_le(raw.data() + 512, 1.0); // active standard deviation
+  // One group, one output, no features, one tree with one leaf.
+  for (int v : {1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0}) detail::put_le(raw, int32_t(v));
+  u32(672, uint32_t(raw.size() - 676));
+  std::vector<uint8_t> frame(ZSTD_compressBound(raw.size()));
+  frame.resize(ZSTD_compress(frame.data(), frame.size(), raw.data(), raw.size(), 1));
+  const Model m = Model::load(frame.data(), frame.size());
+  if (m.level() != 7 || m.alpha() != 2.5 || m.type() != PhysicalType::Int32) std::exit(1);
+
+  auto must_reject = [&](size_t offset, uint8_t value) {
+    auto bad = raw;
+    bad[offset] = value;
+    try { detail::model_file::parse_raw(bad.data(), bad.size()); }
+    catch (const Error&) { return; }
+    std::fprintf(stderr, "accepted invalid model field at byte %zu\n", offset);
+    std::exit(1);
+  };
+  // Nonzero unused slots in each array, including the sign bit of an unused double.
+  for (size_t offset : {132, 154, 384, 447, 527, 607, 647}) must_reject(offset, 128);
+  must_reject(16, 23);     // page compression level
+  must_reject(104, 1);     // trial level with an empty mask
+  must_reject(108, 1);     // trial mask without a level
+  must_reject(124, 2);     // duplicate candidate
+  must_reject(148, 2);     // duplicate input
+  must_reject(148, 111);   // input count exceeds fixed capacity
+  must_reject(672, 0);     // length must account for the entire tree section
+}
+
 int main(int argc, char** argv) {
+  check_model_prefix();
   std::mt19937_64 rng(7);
   Encoder enc;
   const PhysicalType types[] = {PhysicalType::Int32, PhysicalType::Int64, PhysicalType::Double};

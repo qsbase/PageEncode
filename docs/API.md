@@ -107,7 +107,7 @@ class Model {
 
   PhysicalType type() const;
   double alpha() const;                  // stored byte weight in ns per byte
-  const std::string& metadata() const;   // the file's JSON, as stored
+  int level() const;                     // page compression level
 };
 ```
 
@@ -125,7 +125,7 @@ the model for the effective level described below.
 ### Model files
 
 The caller loads a fixture for the page's type and effective compression level. To embed a fixture, compile its
-bytes into the application and pass them to `Model::load`. See the [model file format](MODEL_FORMAT.md).
+bytes into the application and pass them to `Model::load`. [Fixture names and binary format](MODEL_FORMAT.md)
 
 ## Encoding heuristic
 
@@ -437,6 +437,7 @@ include/pageencode/
     policy.hpp           genome, policy and the pick              (detail::policy)
     model_file.hpp       the model file reader                    (detail::model_file)
     model_zstd.hpp       zstd version check, context, and error helper (detail)
+models/                  model fixtures and checksum manifests (docs/MODEL_FORMAT.md)
 third_party/zstd/        the vendored zstd 1.6.0 build
 tests/                   build checks (make check-headers); golden bytes, round trips, corrupt input (make test, make sanitize);
                          fuzz targets (tests/fuzz, make fuzz)

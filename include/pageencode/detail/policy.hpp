@@ -45,7 +45,7 @@ inline Genome parse_genome(Reader& in) {
   G.lagv = int(in.get<uint32_t>()); G.lagd = int(in.get<uint32_t>()); G.plevel = int(in.get<uint32_t>());
   G.encmask = in.get<uint32_t>(); G.triallevel = int(in.get<uint32_t>()); G.trialmask = in.get<uint32_t>();
   if (G.lagv < 1 || G.lagv > 64 || G.lagd < 1 || G.lagd > 64 || G.plevel < 1 || G.plevel > 22 || G.triallevel < 0 ||
-      G.triallevel > 22 || G.encmask > 31 || G.trialmask > 31) fail("bad genome parameters");
+      G.triallevel > 22 || G.encmask > 31 || G.trialmask > 31 || ((G.triallevel == 0) != (G.trialmask == 0))) fail("bad genome parameters");
   return G;
 }
 
@@ -60,34 +60,66 @@ struct Policy {
   std::vector<std::pair<int, int>> src; struct PS { int slot; size_t S; int dict; }; std::vector<PS> ps;
   std::vector<double> mu, sd, lo, hi;
 };
-inline Policy parse_policy(Reader& in, const Genome& G) {
+// Only the leading entries of each fixed-size array are active. Check the rest byte by byte
+// so that even negative zero is rejected in unused floating-point slots.
+inline void zero_padding(Reader& in, size_t bytes) {
+  const uint8_t* padding = in.take(bytes);
+  for (size_t i = 0; i < bytes; ++i)
+    if (padding[i] != 0) fail("policy: nonzero padding");
+}
+
+inline Policy parse_policy(Reader& in, const Genome& G, double alpha) {
+  constexpr int input_capacity = 110;
+  static_assert(input_capacity == NMETA + 3 * NCAND + feat::NOUT, "v1 input table capacity");
   auto finite = [](double v) { if (!std::isfinite(v)) fail("bad policy value"); return v; };
   Policy p;
-  p.target = int(in.get<uint32_t>()); p.alpha = finite(in.get<double>()); p.prior = finite(in.get<double>());
+  p.alpha = finite(alpha);
+  p.target = int(in.get<uint32_t>());
+  p.prior = finite(in.get<double>());
   const uint32_t A = in.get<uint32_t>();
-  // every count is checked before anything is sized by it
-  if (p.target < 0 || p.target > 1 || A < 1 || A > uint32_t(NCAND)) fail("bad policy header");
+  if (p.target < 0 || p.target > 1 || A < 1 || A > NCAND) fail("bad policy header");
   p.nout = p.target ? int(A) : 2 * int(A);
-  p.act.resize(A); for (auto& a : p.act) { a = int(in.get<uint32_t>()); if (a < 0 || a >= NCAND) fail("policy: bad candidate"); }
-  const uint32_t ncol = in.get<uint32_t>(); if (ncol < 1 || ncol > 100000) fail("bad policy header");
+  bool candidates[NCAND] = {};
+  for (uint32_t i = 0; i < A; ++i) {
+    const uint32_t candidate = in.get<uint32_t>();
+    if (candidate >= NCAND || candidates[candidate]) fail("policy: invalid or duplicate candidate");
+    candidates[candidate] = true;
+    p.act.push_back(int(candidate));
+  }
+  zero_padding(in, (NCAND - A) * 4);
+
+  const uint32_t ncol = in.get<uint32_t>();
+  if (ncol < 1 || ncol > input_capacity) fail("bad policy input count");
   p.ncol = int(ncol);
   const unsigned encoded = G.encmask | G.trialmask;
-  p.src.resize(ncol);
-  for (auto& s : p.src) {
-    const uint32_t kind = in.get<uint32_t>(), arg = in.get<uint32_t>();   // compared unsigned: no negative index
-    const bool ok = kind == 0 ? arg < uint32_t(NMETA)
-                  : kind == 4 ? arg < uint32_t(feat::NOUT)
-                  : kind >= 1 && kind <= 3 && arg < uint32_t(NCAND) && ((kind == 3 ? G.trialmask : encoded) >> arg & 1);
-    if (!ok) fail("policy: bad source");
-    s.first = int(kind); s.second = int(arg);
+  bool used[5][feat::NOUT] = {};
+  for (uint32_t i = 0; i < ncol; ++i) {
+    const unsigned kind = in.get<uint8_t>();
+    const unsigned arg = in.get<uint8_t>();
+    const bool valid = kind == 0 ? arg < NMETA
+                     : kind == 4 ? arg < feat::NOUT
+                     : kind >= 1 && kind <= 3 && arg < NCAND && ((kind == 3 ? G.trialmask : encoded) >> arg & 1);
+    if (!valid || used[kind][arg]) fail("policy: invalid or duplicate input");
+    used[kind][arg] = true;
+    p.src.emplace_back(kind, arg);
   }
+  zero_padding(in, (input_capacity - ncol) * 2);
+
   p.ps.resize(A);
   for (auto& s : p.ps) {
     s.slot = in.get<int32_t>(); s.S = in.get<uint32_t>(); s.dict = int(in.get<uint32_t>());
     if (s.slot < -1 || s.slot > feat::NOUT - 4 || s.dict < 0 || s.dict > 1 || s.S > (1u << 20)) fail("policy: bad prior slot");
   }
-  auto rd = [&](std::vector<double>& v, size_t m) { v.resize(m); for (auto& x : v) x = finite(in.get<double>()); };
-  rd(p.mu, size_t(p.nout)); rd(p.sd, size_t(p.nout)); rd(p.lo, A); rd(p.hi, A);
+  zero_padding(in, (NCAND - A) * 12);
+  auto read_values = [&](std::vector<double>& values, size_t active, size_t capacity) {
+    values.resize(active);
+    for (double& value : values) value = finite(in.get<double>());
+    zero_padding(in, (capacity - active) * 8);
+  };
+  read_values(p.mu, p.nout, 2 * NCAND);
+  read_values(p.sd, p.nout, 2 * NCAND);
+  read_values(p.lo, A, NCAND);
+  read_values(p.hi, A, NCAND);
   return p;
 }
 
