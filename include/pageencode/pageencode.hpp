@@ -2,6 +2,7 @@
 // model; encoders and decoders for every candidate. See docs/API.md.
 #ifndef PAGEENCODE_PAGEENCODE_HPP
 #define PAGEENCODE_PAGEENCODE_HPP
+#include "version.hpp"
 #include "types.hpp"
 #include "model.hpp"
 #include "encoder.hpp"

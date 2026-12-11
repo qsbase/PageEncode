@@ -10,6 +10,7 @@ static void put(std::vector<uint8_t>& o, uint64_t v, int bytes) { for (int i = 0
 static void write(const std::string& path, const std::vector<uint8_t>& b) { std::ofstream(path, std::ios::binary).write((const char*)b.data(), (std::streamsize)b.size()); }
 int main(int argc, char** argv) {
   const std::string dir = argv[1]; Encoder enc; int k = 0;
+  enc.set_alp_enabled(true);
   for (int t = 0; t < 3; t++) for (int d = 0; d < gen::NDIST; d++) for (size_t n : {size_t(0), size_t(5), size_t(100), size_t(2000)}) for (int nulls : {0, 1}) {
     const gen::TestPage p = gen::page(PhysicalType(t), d, n, nulls, false, uint64_t(++k));
     for (int ei = 0; ei <= int(Encoding::Alp); ei++) {

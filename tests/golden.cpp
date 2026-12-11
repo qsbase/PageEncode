@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
   if (want.empty()) { std::fprintf(stderr, "no golden hashes in %s\n", argv[1]); return 2; }
   std::map<std::string, std::pair<int, golden::Hash>> got;
   pageencode::Encoder enc;
+  enc.set_alp_enabled(true);
   golden::each_case([&](pageencode::PhysicalType t, int d, pageencode::Encoding e, const gen::TestPage& p) {
     const pageencode::EncodedPage r = enc.encode(p.page(), e);
     auto& g = got[std::string(golden::type_name(t)) + " " + gen::dist_name(d) + " " + golden::encoding_name(e)];

@@ -138,6 +138,9 @@ class Encoder {
  public:
   Encoder() : w_(std::make_unique<detail::policy::State>()) {}
 
+  // Allow writing ALP pages when the intended reader supports them.
+  void set_alp_enabled(bool enabled) noexcept { w_->alp_enabled = enabled; }
+
   // Append mode, with a column chunk's dictionary (docs/API.md, "Chunk dictionaries"): a Dictionary or
   // DictionarySorted page indexes `dictionary`, and the result's `dictionary` holds only the entries this page
   // appended. Decode such a page with the whole dictionary (dictionary.values()). Until the dictionary has an entry,
@@ -157,7 +160,17 @@ class Encoder {
   // A fixed encoding.
   EncodedPage encode(const Page& page, Encoding encoding) { return encode_fixed(page, encoding, true); }
 
-  // An R vector (docs/API.md, "R vectors"): the same four calls on an RPage. The encoder finds the NA rows; a page
+  // A fixed choice bypasses inference and uses the fixed-encoding row limit.
+  EncodedPage encode(const Page& page, const Model& model, Encoding choice) {
+    check_model_type(page.type, model);
+    return choice == Encoding::Model ? encode(page, model) : encode(page, choice);
+  }
+  EncodedPage encode(const Page& page, const Model& model, Encoding choice, ChunkDictionary& dictionary) {
+    check_model_type(page.type, model);
+    return choice == Encoding::Model ? encode(page, model, dictionary) : encode(page, choice, dictionary);
+  }
+
+  // An R vector (docs/API.md, "R vectors"): the same calls on an RPage. The encoder finds the NA rows; a page
   // without one is read in place (no copy, no bitmap), a page with some has its other values packed and its validity
   // built here. The bytes are those of encode(page, ...) with the equivalent Page. The result's views into packed
   // values last until the encoder's next call.
@@ -174,7 +187,20 @@ class Encoder {
     return encode_fixed(p, encoding, dictionary, false);
   }
 
+  EncodedPage encode(const RPage& page, const Model& model, Encoding choice) {
+    check_model_type(physical_type(page.type), model);
+    return choice == Encoding::Model ? encode(page, model) : encode(page, choice);
+  }
+  EncodedPage encode(const RPage& page, const Model& model, Encoding choice, ChunkDictionary& dictionary) {
+    check_model_type(physical_type(page.type), model);
+    return choice == Encoding::Model ? encode(page, model, dictionary) : encode(page, choice, dictionary);
+  }
+
  private:
+  static void check_model_type(PhysicalType type, const Model& model) {
+    if (type != model.type()) throw Error("pageencode: the model is for another physical type");
+  }
+
   // recount: count the validity's nulls against n_nulls (a caller's Page); an RPage's are the encoder's own
   EncodedPage encode_model(const Page& page, const Model& model, bool recount) {
     const auto& plan = model.c_->plan;
@@ -191,6 +217,7 @@ class Encoder {
   EncodedPage encode_fixed(const Page& page, Encoding encoding, bool recount) {
     const int type = check(page, recount, max_page_rows);
     if (encoding == Encoding::Model) throw Error("pageencode: Encoding::Model requires encode(page, model)");
+    if (encoding == Encoding::Alp && !w_->alp_enabled) throw Error("pageencode: ALP encoding is disabled");
     if (int(encoding) > int(Encoding::Alp) || !applies(encoding, page.type)) throw Error("pageencode: the encoding does not apply to the type");
     const size_t n = page.n_rows - page.n_nulls;
     const uint8_t* src = aligned(page, n);

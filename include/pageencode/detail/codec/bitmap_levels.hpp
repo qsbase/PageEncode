@@ -29,7 +29,7 @@ inline int get_bit(const uint8_t* bm, size_t i) { return bm[i >> 3] >> (i & 7) &
 // bytes encode_levels may write for n rows (all bit-packed is ceil(n/8) + 3; this leaves room to spare)
 inline size_t max_bytes(size_t n) { return (n + 7) / 8 + 16; }
 // bytes decode_levels may touch in the bitmap it writes (it stores whole words)
-inline size_t bitmap_capacity(size_t n) { return (n + 7) / 8 + 16; }
+inline size_t bitmap_capacity(size_t n) { return n / 8 + (n % 8 != 0) + 16; }
 // the zero bits of rows [0, n) (bits past row n are ignored)
 inline size_t count_nulls(const uint8_t* bm, size_t n) {
 #if defined(__aarch64__) || defined(__POPCNT__)
@@ -355,13 +355,13 @@ inline void set_ones(uint8_t* bm, size_t i, size_t L) {
 // n levels back into a validity bitmap (bitmap_capacity(n) bytes writable; bits past row n come out 0). False unless
 // the bytes are a valid encoding of exactly n rows (the last run may pad).
 inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) {
-    const size_t nb = (n + 7) / 8;
+    const size_t nb = n / 8 + (n % 8 != 0);
     if (n && len >= 2) {   // one run for the whole page (every page without nulls, every all-null page): one pass
         uint64_t h = 0; int sh = 0; size_t q = 0;
         do { h |= uint64_t(in[q] & 127) << sh; sh += 7; } while ((in[q++] & 128) && q < len && sh <= 28);
         const bool ended = !(in[q - 1] & 128);   // the header's last byte ends it (else the general decoder rejects it)
         const bool rle = ended && !(h & 1) && (h >> 1) == n && q + 1 == len && in[q] <= 1;
-        const bool bp = ended && (h & 1) && (h >> 1) == nb && q + nb == len;
+        const bool bp = ended && (h & 1) && (h >> 1) == nb && nb == len - q;
         if (rle || bp) {
             if (rle) std::memset(bm, in[q] ? 0xFF : 0, nb); else std::memcpy(bm, in + q, nb);
             if (n & 7) bm[nb - 1] &= uint8_t((1u << (n & 7)) - 1);
@@ -375,7 +375,9 @@ inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) 
         uint64_t h = 0; int sh = 0;
         do { if (q >= len || sh > 28) return false; h |= uint64_t(in[q] & 127) << sh; sh += 7; } while (in[q++] & 128);
         if (h & 1) {   // bit-packed: g bytes of rows at row i
-            size_t g = h >> 1; if (g == 0 || q + g > len || 8 * (g - 1) >= n - i) return false;
+            const size_t groups_left = 1 + (n - i - 1) / 8;
+            if (!(h >> 1) || (h >> 1) > groups_left || (h >> 1) > len - q) return false;
+            const size_t g = size_t(h >> 1);
             const uint8_t* src = in + q; size_t b = i >> 3; int s = i & 7;
             if (s == 0) std::memcpy(bm + b, src, g);
             else {   // shifted: OR whole words in (the rows from i on are 0 until now)
@@ -390,10 +392,12 @@ inline bool decode_levels(const uint8_t* in, size_t len, size_t n, uint8_t* bm) 
                     bm[b + k + 8] |= uint8_t(w >> (64 - s));
                 }
             }
-            i += 8 * g; q += g;
+            i = g == groups_left ? n : i + 8 * g;
+            q += g;
             if (i >= n && q != len) return false;
         } else {   // RLE: L rows of one value
-            size_t L = h >> 1; if (L == 0 || q >= len || i + L > n || in[q] > 1) return false;
+            if (!(h >> 1) || (h >> 1) > n - i || q >= len || in[q] > 1) return false;
+            const size_t L = size_t(h >> 1);
             if (in[q++]) set_ones(bm, i, L);
             i += L;
         }

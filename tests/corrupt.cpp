@@ -3,6 +3,7 @@
 // sanitize). Valid encoded pages and model files are truncated at every length (small ones), have bytes flipped at
 // random, and get wrong counts.        corrupt [MODEL_FILE ...]
 #include "gen.hpp"
+#include "synthetic_model.hpp"
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -24,20 +25,8 @@ static std::vector<uint8_t> copy(ByteView b) { return std::vector<uint8_t>(b.dat
 
 // A one-candidate model exercises padding that a five-candidate fixture cannot cover.
 static void check_model_prefix() {
-  detail::Bytes raw(676, 0);
-  std::memcpy(raw.data(), "PEMODEL\0", 8);
-  auto u32 = [&](size_t offset, uint32_t value) { detail::store_le(raw.data() + offset, value); };
-  u32(8, 1); u32(16, 7);
-  detail::store_le(raw.data() + 20, 2.5);   // alpha
-  u32(88, 1); u32(92, 1); u32(96, 1);    // lags, probe level
-  u32(112, 1); u32(124, 1); u32(148, 1);  // one combined output, one candidate, one input
-  detail::store_le(raw.data() + 512, 1.0); // active standard deviation
-  // One group, one output, no features, one tree with one leaf.
-  for (int v : {1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0}) detail::put_le(raw, int32_t(v));
-  u32(672, uint32_t(raw.size() - 676));
-  std::vector<uint8_t> frame(ZSTD_compressBound(raw.size()));
-  frame.resize(ZSTD_compress(frame.data(), frame.size(), raw.data(), raw.size(), 1));
-  const Model m = Model::load(frame.data(), frame.size());
+  const auto raw = synthetic::constant_model(PhysicalType::Int32, {{0, 0.0f}});
+  const Model m = synthetic::load(raw);
   if (m.level() != 7 || m.alpha() != 2.5 || m.type() != PhysicalType::Int32) std::exit(1);
 
   auto must_reject = [&](size_t offset, uint8_t value) {
@@ -63,6 +52,7 @@ int main(int argc, char** argv) {
   check_model_prefix();
   std::mt19937_64 rng(7);
   Encoder enc;
+  enc.set_alp_enabled(true);
   const PhysicalType types[] = {PhysicalType::Int32, PhysicalType::Int64, PhysicalType::Double};
   const size_t sizes[] = {0, 1, 33, 300, 5000};
   for (PhysicalType t : types)

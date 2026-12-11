@@ -37,6 +37,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const unsigned lb = unsigned(in.take(1));
   const size_t limit = lb < 128 ? ChunkDictionary::max_bytes : (lb - 128) * w;
   static Encoder e;   // reused across inputs, as a worker's encoder is across chunks
+  e.set_alp_enabled(true);
   ChunkDictionary d(t, limit);
   std::vector<Stored> st;
   for (int k = 0; k < pages && in.n; k++) {

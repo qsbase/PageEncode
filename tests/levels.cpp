@@ -172,6 +172,10 @@ static void bits_case(const std::vector<uint8_t>& bm, size_t n, bool pass_null) 
         for (size_t i = 0; i < n; ++i) rows[i] = uint8_t(bm[i >> 3] >> (i & 7) & 1);
         CHECK(got == greedy_ref(rows), "n %zu: not the greedy rule's bytes", n);
     }
+    std::vector<uint8_t> bits(pageencode::LevelDecoder::validity_bytes(n), 0xff);
+    pageencode::LevelDecoder::decode_bitmap({got.data(), got.size()}, n, bits.data());
+    for (size_t i = 0; i < n; ++i)
+        if ((bits[i / 8] ^ bm[i / 8]) & (1u << (i % 8))) { CHECK(false, "bitmap differs at row %zu", i); break; }
     if (!n) { CHECK(got.empty(), "n 0: wrote bytes"); return; }
     // decodes back (as dictionary ids into {0, 1} at width 1, for any n)
     std::vector<uint8_t> data = {1};
@@ -226,6 +230,9 @@ static void level_encoder_api() {
         for (auto& x : v) { x = uint32_t(rng() % lim); if (rng() % 3 == 0 && &x != v.data()) x = *(&x - 1); }
         std::vector<uint8_t> got = {7};
         enc.encode_rle_bit_packed(v.data(), n, w, got);
+        std::vector<uint32_t> decoded(n);
+        pageencode::LevelDecoder::decode_rle_bit_packed({got.data() + 1, got.size() - 1}, n, w, decoded.data());
+        CHECK(decoded == v, "standalone ID round trip: n %zu w %d", n, w);
         Bytes want;
         reference_rle_bit_packed(v.data(), n, w, want);
         CHECK(got.size() == want.size() + 1 && got[0] == 7 && std::equal(want.begin(), want.end(), got.begin() + 1), "encode_rle_bit_packed: n %zu w %d differs", n, w);
@@ -350,7 +357,33 @@ static void check_minimum_size() {
     }
 }
 
+static void standalone_decode_cases() {
+    using pageencode::LevelDecoder;
+    auto rejects = [](auto read) {
+        try { read(); } catch (const pageencode::Error&) { return true; }
+        return false;
+    };
+    // Two RLE values followed by three literals, with five padding slots.
+    const uint8_t mixed[] = {4, 3, 3, 0x24, 0xff};
+    uint32_t ids[5] = {};
+    LevelDecoder::decode_rle_bit_packed({mixed, sizeof(mixed)}, 5, 2, ids);
+    const uint32_t expected[] = {3, 3, 0, 1, 2};
+    CHECK(std::equal(ids, ids + 5, expected), "mixed standalone stream");
+    LevelDecoder::decode_bitmap({}, 0, nullptr);
+    LevelDecoder::decode_rle_bit_packed({}, 0, 0, nullptr);
+    for (const Bytes& bad : {Bytes{}, Bytes{0}, Bytes{1}, Bytes{0x80}, Bytes{2},
+                            Bytes{4, 0}, Bytes{2, 2}, Bytes{5, 0, 0}, Bytes{3}, Bytes{3, 0, 0}}) {
+        const pageencode::ByteView stream{bad.data(), bad.size()};
+        Bytes bitmap(LevelDecoder::validity_bytes(1));
+        CHECK(rejects([&] { LevelDecoder::decode_bitmap(stream, 1, bitmap.data()); }), "bad bitmap accepted");
+        CHECK(rejects([&] { LevelDecoder::decode_rle_bit_packed(stream, 1, 1, ids); }), "bad ID stream accepted");
+    }
+    for (int width : {-1, 33})
+        CHECK(rejects([&] { LevelDecoder::decode_rle_bit_packed({}, 0, width, nullptr); }), "bad width accepted");
+}
+
 int main() {
+    standalone_decode_cases();
     check_minimum_size();
     // exhaustive: every array of up to 14 ids over {0, 1} and up to 9 over {0, 1, 2}
     for (uint32_t base : {2u, 3u}) {

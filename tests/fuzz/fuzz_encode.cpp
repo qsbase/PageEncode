@@ -1,6 +1,6 @@
 // Encoding with real models on arbitrary values: features, trials and trees on any data. Models: the files listed in
 // PAGEENCODE_FUZZ_MODELS (colon-separated), loaded once. The pick's encoding must decode back to the values.
-//   u8 model index, u8 flags (bit 0: insert nulls, bits 1-3: logical type, bit 4: UTC), then the values (whole values only)
+//   u8 model index, u8 flags (bit 0: insert nulls, bits 1-3: logical type, bit 4: UTC, bit 5: allow ALP), then the values (whole values only)
 #include "input.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +31,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   } else p.n_rows = n;
   p.values = vals.data();
   static Encoder e;
+  e.set_alp_enabled((flags & 32) != 0);
   const EncodedPage r = e.encode(p, m);
+  if (!(flags & 32) && r.encoding == Encoding::Alp) std::abort();
   auto out = fuzz::exact(vals.size()), validity = fuzz::exact(Decoder::validity_bytes(p.n_rows));
   Decoder().decode(r, out.data(), validity.data());
   if (out != vals) std::abort();

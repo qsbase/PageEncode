@@ -1,6 +1,7 @@
 // One zstd frame containing the fixed-size v1 prefix and the trees (docs/MODEL_FORMAT.md).
 #ifndef PAGEENCODE_DETAIL_MODEL_FILE_HPP
 #define PAGEENCODE_DETAIL_MODEL_FILE_HPP
+#include "../version.hpp"
 #include "model_zstd.hpp"
 #include "common.hpp"
 #include "policy.hpp"
@@ -11,6 +12,7 @@ namespace detail {
 namespace model_file {
 
 constexpr uint32_t version = 1;
+static_assert(version == PAGEENCODE_VERSION_MAJOR, "library major version must match the model format");
 constexpr size_t prefix_size = 676;
 constexpr size_t max_decompressed = size_t(64) << 20;
 

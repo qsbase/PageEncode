@@ -56,6 +56,8 @@ static void round_trip(fuzz::In& in) {
   packed.resize(packed.size() + 8);
   RPage r; r.type = t; r.values = vals.data(); r.n_rows = rows; r.nullable = !(flags & 1);
   Encoder er, ep;
+  er.set_alp_enabled(true);
+  ep.set_alp_enabled(true);
   if (!r.nullable && nulls) {
     try { er.encode(r, Encoding::Plain); std::abort(); } catch (const Error&) {}
     return;

@@ -4,6 +4,7 @@
 // pages past that (to 2^21 + 4093 rows) with every fixed encoding, their greedy levels, and the models refusing them.
 // Also the encoder's argument checks.        roundtrip [MODEL_FILE ...]
 #include "gen.hpp"
+#include "synthetic_model.hpp"
 #include "arrow_delta_fixture.hpp"
 #include <cmath>
 #include <cstdio>
@@ -148,9 +149,38 @@ static void each_page(F&& f) {
         }
 }
 
+static void check_alp_setting() {
+  const auto data = gen::page(PhysicalType::Double, 1, 100, 0, false, 81);
+  const Page page = data.page();
+  Encoder writer, other;
+  auto rejects_alp = [&](Encoder& enc) {
+    try { enc.encode(page, Encoding::Alp); } catch (const Error&) { return true; }
+    return false;
+  };
+  CHECK(rejects_alp(writer), "ALP must be off by default");
+  writer.set_alp_enabled(true);
+  check_roundtrip(data, writer.encode(page, Encoding::Alp), false, "ALP opt-in");
+  CHECK(rejects_alp(other), "enabling ALP affected a second encoder");
+  writer.set_alp_enabled(false);
+  CHECK(rejects_alp(writer), "ALP still enabled after disabling it");
+
+  // Synthetic DOUBLE scores: ALP, dictionary, BSS, PLAIN in order of increasing cost.
+  const Model ranked = synthetic::load(synthetic::constant_model(PhysicalType::Double,
+                                         {{0, 4.0f}, {1, 3.0f}, {2, 2.0f}, {4, 1.0f}}));
+  writer.set_alp_enabled(true);
+  CHECK(writer.encode(page, ranked).encoding == Encoding::Alp, "model should prefer ALP");
+  writer.set_alp_enabled(false);
+  CHECK(writer.encode(page, ranked).encoding == Encoding::Dictionary, "dictionary is the runner-up");
+  ChunkDictionary full(page.type, 0);
+  CHECK(writer.encode(page, ranked, full).encoding == Encoding::ByteStreamSplit, "BSS is next with a full dictionary");
+}
+
 int main(int argc, char** argv) {
   // fixed encodings
-  Encoder enc, bare;
+  check_alp_setting();
+  Encoder enc, bare, compatible;
+  enc.set_alp_enabled(true);
+  bare.set_alp_enabled(true);
   check_arrow_delta_layout();
   check_encoding_heuristic(enc);
   size_t pages = 0;
@@ -187,6 +217,11 @@ int main(int argc, char** argv) {
       char what[200];
       std::snprintf(what, sizeof what, "%s: %s %s n=%zu nulls=%d", argv[a], type_name(p.type), gen::dist_name(d), p.n_rows, nulls);
       const EncodedPage e = enc.encode(p.page(), m);
+      if (e.encoding == Encoding::Alp) {
+        const auto fallback = compatible.encode(p.page(), m);
+        CHECK(fallback.encoding != Encoding::Alp, "default encoder selected ALP");
+        check_roundtrip(p, fallback, mis, what);
+      }
       picks[int(e.encoding)]++;
       check_roundtrip(p, e, mis, what);
       if (p.n_nulls) check_values_only(p, e, [&](const Page& q) { return bare.encode(q, m); }, what);

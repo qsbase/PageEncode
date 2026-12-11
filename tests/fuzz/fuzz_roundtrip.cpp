@@ -21,7 +21,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const auto vals = in.bytes(want * w);
   if (nulls != 1) p.n_rows = want;
   p.nullable = nulls != 2; p.values = vals.data();
-  Encoder e; const EncodedPage r = e.encode(p, enc);
+  Encoder e;
+  e.set_alp_enabled(true);
+  const EncodedPage r = e.encode(p, enc);
   auto out = fuzz::exact(vals.size()), validity = fuzz::exact(Decoder::validity_bytes(p.n_rows));
   Decoder().decode(r, out.data(), p.nullable ? validity.data() : nullptr);
   if (out != vals) std::abort();

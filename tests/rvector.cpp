@@ -127,6 +127,31 @@ static void check_decode(const RVec& r, const EncodedPage& e, bool misaligned, c
 
 template <class F> static bool throws(F f) { try { f(); } catch (const Error&) { return true; } return false; }
 
+template <class PageType>
+static void check_choice(const PageType& page, PhysicalType type, const Model& model) {
+  Encoder routed, direct;
+  ChunkDictionary actual_dict(type), expected_dict(type);
+  if (model.type() != type) {
+    CHECK(throws([&] { routed.encode(page, model, Encoding::Plain); }), "fixed choice accepted a mismatched model");
+    CHECK(throws([&] { routed.encode(page, model, Encoding::Dictionary, actual_dict); }), "chunk accepted a mismatched model");
+    CHECK(actual_dict.size() == 0, "rejected call changed the dictionary");
+    return;
+  }
+  if (type == PhysicalType::Double) {
+    CHECK(throws([&] { routed.encode(page, model, Encoding::Alp, actual_dict); }), "chunk accepted ALP without opt-in");
+    CHECK(actual_dict.size() == 0, "rejected ALP request changed the dictionary");
+  }
+  for (Encoding choice : {Encoding::Plain, Encoding::Dictionary, Encoding::Model}) {
+    const auto expected = choice == Encoding::Model ? direct.encode(page, model) : direct.encode(page, choice);
+    CHECK(same_page(routed.encode(page, model, choice), expected), "routed page differs from direct encode");
+    const auto expected_chunk = choice == Encoding::Model ? direct.encode(page, model, expected_dict)
+                                                          : direct.encode(page, choice, expected_dict);
+    CHECK(expected_chunk.encoding != Encoding::Alp, "default chunk encoder selected ALP");
+    CHECK(same_page(routed.encode(page, model, choice, actual_dict), expected_chunk), "routed chunk page differs");
+    CHECK(same(actual_dict.values(), expected_dict.values()), "routed chunk dictionary differs");
+  }
+}
+
 int main(int argc, char** argv) {
   std::vector<Model> models;
   for (int a = 1; a < argc; a++) models.push_back(Model::load_file(argv[a]));
@@ -162,6 +187,14 @@ int main(int argc, char** argv) {
   for (RType t : {RType::Integer, RType::Real, RType::Integer64}) {
     const PhysicalType pt = physical_type(t);
     Encoder enc_r, enc_p;   // reused across every page (and after the error cases below)
+    enc_r.set_alp_enabled(true);
+    enc_p.set_alp_enabled(true);
+    const RVec sample = make(t, 1, 1000, 4, 900);
+    const OPage packed = oracle_page(sample, true);
+    for (const Model& model : models) {
+      check_choice(packed.page, pt, model);
+      check_choice(rpage(sample, true), pt, model);
+    }
     for (size_t rows : sizes) for (int pattern = 0; pattern < 8; pattern++) for (int dist = 0; dist < gen::NDIST; dist++) {
       if (rows == (size_t(1) << 17) && dist % 3) continue;   // the large size on a third of the distributions
       if (rows > (size_t(1) << 17) && dist != 4) continue;    // past max_rows: one distribution, every NA pattern

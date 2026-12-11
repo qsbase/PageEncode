@@ -94,6 +94,7 @@ $(B)/fuzz/fuzz_%: tests/fuzz/fuzz_%.cpp tests/fuzz/input.hpp $(HEADERS) $(B)/fuz
 	$(FUZZ_CXX) -std=c++17 $(FUZZ_SAN) -fsanitize=fuzzer $(ZSTD_CFLAGS) -Iinclude $< $(B)/fuzz/zstd.o -pthread -o $@
 fuzz-build: $(FUZZ_TARGETS:%=$(B)/fuzz/fuzz_%)
 $(B)/roundtrip $(B)/san/roundtrip: tests/arrow_delta_fixture.hpp
+$(B)/roundtrip $(B)/corrupt $(B)/san/roundtrip $(B)/san/corrupt: tests/synthetic_model.hpp
 $(B)/fuzz/seeds: tests/fuzz/seeds.cpp tests/arrow_delta_fixture.hpp tests/gen.hpp $(HEADERS) $(ZSTD_OBJ)
 	@mkdir -p $(B)/fuzz
 	$(CXX) $(CXXFLAGS) $(ZSTD_CFLAGS) -Iinclude $< $(ZSTD_OBJ) -pthread -o $@

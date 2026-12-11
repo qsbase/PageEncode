@@ -14,11 +14,13 @@ Choose the file named `<type>-CL<two-digit level>-int16-quantized.pemodel.zst` f
 The model files themselves use level 22. Each bundle's `manifest.tsv` lists filenames, types, page compression
 levels, file sizes, and SHA-256 checksums.
 
-From the repository root, `python3 tools/validate_models.py` verifies both bundles against their manifests,
-checks the header and zero padding, accounts for every tree record, and prints a SHA-256 digest of each tree section. The script
-requires Python 3.14 or later. The C++ loader also validates the tree structure when it opens a model.
+From the repository root, `python3 tools/validate_models.py` checks each model against its bundle manifest
+and prints the SHA-256 digest of its tree section. It checks file sizes, header fields, padding, tree structure,
+and the numeric parameters used for prediction. The script requires Python 3.14 or later.
 
 ## Version 1 layout
+
+The model version matches the library's major version. Minor and patch releases share the same model format.
 
 One zstd frame holds a 676-byte prefix followed by the trees. The frame declares the decompressed size
 (at most 64 MiB). The tables list fields in wire order, little-endian, with no alignment padding.

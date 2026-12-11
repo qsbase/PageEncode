@@ -211,6 +211,7 @@ inline void page_meta(size_t values, size_t rows, size_t nulls, int logical, int
 
 // ------------------------------------------------------------------ per-encoder state, reused by every page
 struct State {
+  bool alp_enabled = false;
   Codecs cd; Bytes zout; Encoded enc[NCAND]; float out[feat::NOUT], meta[NMETA];
   size_t esz[NCAND] = {}, edict[NCAND] = {}, tsz[NCAND] = {};   // this page's ENC encoded and dictionary bytes, TRIAL stored bytes
   std::vector<float> x; std::vector<uint8_t> bins; double P[16], cost[NCAND]; float acc[16];   // cost: per action
@@ -307,13 +308,14 @@ PAGEENCODE_INLINE void infer(const Plan& M, State& w, size_t n, size_t rows, siz
   }
   for (int a = 0; a < A; a++) w.cost[a] = pol.target ? P[a] : std::exp2(P[A + a]) * nv + pol.alpha * std::exp2(P[a]) * raw;
 }
-// The candidate of the action of least cost (the first on a tie). dict false: no dictionary encoding (PLAIN when the
-// model has no other action).
+// Lowest-cost eligible candidate, first on a tie. Fall back to PLAIN if none is eligible.
 inline int choose(const Plan& M, const State& w, bool dict) {
   const Policy& pol = M.pol; const int A = (int)pol.act.size();
   int best = -1; double bv = 0;
   for (int a = 0; a < A; a++) {
-    if (!dict) { const Encoding e = candidate(M.type, pol.act[size_t(a)]); if (e == Encoding::Dictionary || e == Encoding::DictionarySorted) continue; }
+    const Encoding e = candidate(M.type, pol.act[size_t(a)]);
+    if (e == Encoding::Alp && !w.alp_enabled) continue;
+    if (!dict && (e == Encoding::Dictionary || e == Encoding::DictionarySorted)) continue;
     if (best < 0 || w.cost[a] < bv) { bv = w.cost[a]; best = a; }
   }
   return best < 0 ? 0 : pol.act[size_t(best)];

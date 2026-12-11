@@ -150,6 +150,9 @@ int main(int argc, char** argv) {
   const size_t sizes[] = {0, 1, 7, 1000, 4097, size_t(1) << 17};
   std::mt19937_64 rng(7);
   Encoder enc, plain_enc, again_enc;
+  enc.set_alp_enabled(true);
+  plain_enc.set_alp_enabled(true);
+  again_enc.set_alp_enabled(true);
   size_t chunks = 0, pages = 0, dict_pages = 0, later_dict_pages = 0, sorted_chunks = 0, refused = 0;
   size_t model_picks[6] = {}, later_model_dict_picks = 0;
   for (PhysicalType t : types) {

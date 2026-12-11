@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
   if (a < argc && std::string(argv[a]) == "--pick") { picks = true; a++; }
   if (a >= argc) { std::fprintf(stderr, "usage: parity [--pick] MODEL_FILE ...\n"); return 2; }
   detail::policy::State st;
+  st.alp_enabled = true;   // compare unrestricted model picks
   for (; a < argc; a++) {
     std::ifstream f(argv[a], std::ios::binary);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
